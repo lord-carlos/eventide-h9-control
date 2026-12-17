@@ -247,3 +247,19 @@ def test_simulated_transport_is_always_present() -> None:
     assert transport.is_port_present() is True
     transport.close()
     assert transport.is_port_present() is True
+
+
+def test_midi_transport_send_sysex_accepts_and_materializes_iterators() -> None:
+    class _RecordingMidi:
+        def __init__(self) -> None:
+            self.sent: list[int] | None = None
+
+        def send_sysex(self, data: Sequence[int]) -> None:
+            self.sent = list(data)
+
+    midi = _RecordingMidi()
+    transport = MidiTransport(midi)  # type: ignore[arg-type]
+
+    transport.send_sysex(iter([0xF0, 0x1C, 0x70, 0x01, 0x4E, 0xF7]))
+
+    assert midi.sent == [0xF0, 0x1C, 0x70, 0x01, 0x4E, 0xF7]

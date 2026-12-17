@@ -67,7 +67,9 @@ class MidiTransport:
             data_list = list(bytes(framed_or_unframed))  # type: ignore[arg-type]
 
         logger.debug("TX sysex: %s", format_sysex_bytes(data_list))
-        self._midi.send_sysex(framed_or_unframed)
+        # Send the materialized list: a generator/iterator would have been
+        # exhausted by list() above and would transmit an empty SysEx.
+        self._midi.send_sysex(data_list)
 
     def receive_pending(self) -> list[mido.Message]:
         messages = self._midi.receive_pending()

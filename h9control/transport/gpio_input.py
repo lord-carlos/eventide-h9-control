@@ -156,7 +156,12 @@ class GpioInputManager:
                         self._logger.info(
                             f"GPIO pin {pin} hold action triggered on release"
                         )
-                        hold_action()
+                        try:
+                            hold_action()
+                        except Exception as e:
+                            self._logger.exception(
+                                f"GPIO pin {pin} hold action failed: {e}"
+                            )
 
                 state.press_time = None
 
