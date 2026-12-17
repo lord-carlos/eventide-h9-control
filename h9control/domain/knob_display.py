@@ -5,6 +5,7 @@ from enum import Enum
 
 from h9control.domain.knob_control import (
     MAX_MIDI_CC_VALUE,
+    is_timefactor_algorithm,
     midi_cc_from_raw,
     raw_from_midi_cc,
 )
@@ -88,10 +89,6 @@ _TIMEFACTOR_DELAY_NOTE_POINTS: list[tuple[int, TimeDivision]] = [
     (124, TimeDivision.N1_1),
 ]
 
-# Can probably be deleted at some point.
-_TIMEFACTOR_ALGO_KEYS = {"DIGDLY", "VNTAGE", "TAPE", "MODDLY"}
-
-
 def _pct_from_raw(value: int) -> float:
     """Convert raw 14-bit knob value to percentage (0-100)."""
     return (value / MAX_KNOB_VALUE_14BIT) * 100.0
@@ -167,8 +164,9 @@ def format_knob_value(
     algo = algorithm_key.upper()
     name = knob_name.upper()
 
-    # TimeFactor delay time knobs -> musical divisions
-    if name in {"DLY-A", "DLY-B"}:
+    # TimeFactor delay time knobs -> musical divisions. Other families may
+    # have DLY-A/B knobs too, but those are not note divisions.
+    if name in {"DLY-A", "DLY-B"} and is_timefactor_algorithm(algo):
         div = quantize_timefactor_delay_note(raw_value)
         if div == TimeDivision.OFF:
             return QuantizedValue(label="No DLY", division=div)
@@ -199,7 +197,7 @@ def format_knob_value(
     # TimeFactor mix between A/B
     # TODO: I think this should be:
     # A10+B0 A10+B01 A10+B02 A10+B03 A10+B04 A10+B05 A10+B06 A10+B07 A10+B08 A10+B09 A10+B10 A09+B10 A08+B10 A07+B10 A06+B10 A05+B10 A04+B10 A03+B10 A02+B10 A01+B10 A00+B10
-    if algo in _TIMEFACTOR_ALGO_KEYS and name == "DLYMIX":
+    if is_timefactor_algorithm(algo) and name == "DLYMIX":
         return QuantizedValue(label=format_timefactor_dlymix(raw_value), division=None)
 
     return None

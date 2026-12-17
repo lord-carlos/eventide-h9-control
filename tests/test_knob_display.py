@@ -78,7 +78,25 @@ def test_format_speed_knob_in_hz() -> None:
 
 def test_format_dlymix_only_for_timefactor_algos() -> None:
     assert format_knob_value(algorithm_key="DIGDLY", knob_name="DLYMIX", raw_value=_pct_raw(50.0)).label == "A10 + B10"
+    assert format_knob_value(algorithm_key="DUCKER", knob_name="DLYMIX", raw_value=_pct_raw(50.0)).label == "A10 + B10"
     assert format_knob_value(algorithm_key="HALL", knob_name="DLYMIX", raw_value=_pct_raw(50.0)) is None
+
+
+def test_delay_note_divisions_only_apply_to_timefactor_algos() -> None:
+    timefactor = format_knob_value(
+        algorithm_key="DUCKER", knob_name="DLY-A", raw_value=0
+    )
+    assert timefactor is not None
+    assert timefactor.label == "No DLY"
+
+    # PitchFactor/Space/H9 delays are not musical divisions.
+    for algo in ("HARMNY", "MICRO", "BKHOLE", "SPCTME"):
+        assert (
+            format_knob_value(
+                algorithm_key=algo, knob_name="DLY-A", raw_value=_pct_raw(50.0)
+            )
+            is None
+        )
 
 
 def test_format_unknown_knob_returns_none() -> None:
