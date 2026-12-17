@@ -9,6 +9,54 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _safe_int(value: object, default: int) -> int:
+    return int(value) if _is_int(value) else default
+
+
+def _safe_optional_int(value: object, default: int | None = None) -> int | None:
+    return int(value) if _is_int(value) else default
+
+
+def _safe_float(value: object, default: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    return float(value)
+
+
+def _safe_bool(value: object, default: bool) -> bool:
+    return value if isinstance(value, bool) else default
+
+
+def _safe_str(value: object, default: str) -> str:
+    return value if isinstance(value, str) else default
+
+
+def _safe_channels(value: object, default: list[int]) -> list[int]:
+    if (
+        isinstance(value, list)
+        and len(value) >= 2
+        and all(_is_int(channel) and channel >= 0 for channel in value[:2])
+    ):
+        return [int(channel) for channel in value[:2]]
+    return list(default)
+
+
+def _safe_keyboard_map(value: object) -> dict[str, list[str]]:
+    if not isinstance(value, dict):
+        return ShortcutsConfig.default().keyboard
+    cleaned: dict[str, list[str]] = {}
+    for action, keys in value.items():
+        if isinstance(action, str) and isinstance(keys, list) and all(
+            isinstance(key, str) for key in keys
+        ):
+            cleaned[action] = list(keys)
+    return cleaned if cleaned else ShortcutsConfig.default().keyboard
+
+
 @dataclass
 class AudioConfig:
     input_device_id: int | None = None
@@ -153,75 +201,121 @@ class ConfigManager:
             return AppConfig.default()
 
         try:
-            with open(self.config_path, "r") as f:
+            with open(self.config_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
+            if not isinstance(data, dict):
+                raise ValueError("config root must be a JSON object")
 
-                audio_data = data.get("audio", {})
-                audio_config = AudioConfig(
-                    input_device_id=audio_data.get("input_device_id"),
-                    input_channels=audio_data.get("input_channels", 1),
-                    auto_bpm_mode=audio_data.get("auto_bpm_mode", "manual"),
-                    selected_channels=audio_data.get("selected_channels", [0, 1]),
-                    min_bpm=audio_data.get("min_bpm", 90.0),
-                    max_bpm=audio_data.get("max_bpm", 150.0),
+            audio_data = data.get("audio", {})
+            if not isinstance(audio_data, dict):
+                audio_data = {}
+            auto_bpm_mode = audio_data.get("auto_bpm_mode", "manual")
+            if auto_bpm_mode not in ("manual", "continuous"):
+                auto_bpm_mode = "manual"
+            audio_config = AudioConfig(
+                input_device_id=_safe_optional_int(
+                    audio_data.get("input_device_id")
+                ),
+                input_channels=_safe_int(audio_data.get("input_channels"), 1),
+                auto_bpm_mode=auto_bpm_mode,
+                selected_channels=_safe_channels(
+                    audio_data.get("selected_channels"), [0, 1]
+                ),
+                min_bpm=_safe_float(audio_data.get("min_bpm"), 90.0),
+                max_bpm=_safe_float(audio_data.get("max_bpm"), 150.0),
+            )
+
+            shortcuts_data = data.get("shortcuts", {})
+            if not isinstance(shortcuts_data, dict):
+                shortcuts_data = {}
+            keyboard_data = _safe_keyboard_map(shortcuts_data.get("keyboard", {}))
+            gpio_data = shortcuts_data.get("gpio", {})
+            if not isinstance(gpio_data, dict):
+                gpio_data = {}
+            rotary_encoders_data = shortcuts_data.get("rotary_encoders", {})
+            if not isinstance(rotary_encoders_data, dict):
+                rotary_encoders_data = {}
+
+            # Parse GPIO bindings; skip malformed entries instead of failing
+            # the whole config load.
+            gpio_bindings = {}
+            for action, gpio_cfg in gpio_data.items():
+                if not isinstance(action, str) or not isinstance(gpio_cfg, dict):
+                    continue
+                if not _is_int(gpio_cfg.get("pin")):
+                    continue
+                gpio_bindings[action] = GpioBindingConfig(
+                    pin=int(gpio_cfg["pin"]),
+                    pull=gpio_cfg.get("pull", "up"),
+                    edge=_safe_str(gpio_cfg.get("edge"), "falling"),
+                    debounce_ms=_safe_int(gpio_cfg.get("debounce_ms"), 50),
+                    hold_threshold_ms=_safe_int(
+                        gpio_cfg.get("hold_threshold_ms"), 500
+                    ),
+                    is_modifier=_safe_bool(gpio_cfg.get("is_modifier"), False),
+                    modifier_name=gpio_cfg.get("modifier_name")
+                    if isinstance(gpio_cfg.get("modifier_name"), str)
+                    or gpio_cfg.get("modifier_name") is None
+                    else None,
                 )
 
-                shortcuts_data = data.get("shortcuts", {})
-                keyboard_data = shortcuts_data.get("keyboard", {})
-                gpio_data = shortcuts_data.get("gpio", {})
-                rotary_encoders_data = shortcuts_data.get("rotary_encoders", {})
-
-                # Parse GPIO bindings
-                gpio_bindings = {}
-                for action, gpio_cfg in gpio_data.items():
-                    gpio_bindings[action] = GpioBindingConfig(
-                        pin=gpio_cfg["pin"],
-                        pull=gpio_cfg.get("pull", "up"),
-                        edge=gpio_cfg.get("edge", "falling"),
-                        debounce_ms=gpio_cfg.get("debounce_ms", 50),
-                        hold_threshold_ms=gpio_cfg.get("hold_threshold_ms", 500),
-                        is_modifier=gpio_cfg.get("is_modifier", False),
-                        modifier_name=gpio_cfg.get("modifier_name"),
-                    )
-
-                # Parse rotary encoder bindings
-                rotary_encoder_bindings = {}
-                for encoder_name, encoder_cfg in rotary_encoders_data.items():
-                    rotary_encoder_bindings[encoder_name] = RotaryEncoderConfig(
-                        clk_pin=encoder_cfg["clk_pin"],
-                        dt_pin=encoder_cfg["dt_pin"],
-                        action_cw=encoder_cfg["action_cw"],
-                        action_ccw=encoder_cfg["action_ccw"],
-                        modifiers=encoder_cfg.get("modifiers", {}),
-                    )
-
-                shortcuts_config = ShortcutsConfig(
-                    keyboard=keyboard_data
-                    if keyboard_data
-                    else ShortcutsConfig.default().keyboard,
-                    gpio=gpio_bindings,
-                    rotary_encoders=rotary_encoder_bindings,
+            # Parse rotary encoder bindings
+            rotary_encoder_bindings = {}
+            for encoder_name, encoder_cfg in rotary_encoders_data.items():
+                if not isinstance(encoder_name, str) or not isinstance(
+                    encoder_cfg, dict
+                ):
+                    continue
+                if not (
+                    _is_int(encoder_cfg.get("clk_pin"))
+                    and _is_int(encoder_cfg.get("dt_pin"))
+                    and isinstance(encoder_cfg.get("action_cw"), str)
+                    and isinstance(encoder_cfg.get("action_ccw"), str)
+                ):
+                    continue
+                modifiers = encoder_cfg.get("modifiers", {})
+                if not isinstance(modifiers, dict):
+                    modifiers = {}
+                rotary_encoder_bindings[encoder_name] = RotaryEncoderConfig(
+                    clk_pin=int(encoder_cfg["clk_pin"]),
+                    dt_pin=int(encoder_cfg["dt_pin"]),
+                    action_cw=encoder_cfg["action_cw"],
+                    action_ccw=encoder_cfg["action_ccw"],
+                    modifiers=modifiers,
                 )
 
-                lock_delay = data.get("lock_delay", False)
-                lock_feedback = data.get("lock_feedback", False)
-                lock_pitch = data.get("lock_pitch", False)
-                knob_order_list = data.get(
-                    "knob_order", ["DLY-A", "DLY-B", "FBK-A", "FBK-B"]
-                )
+            shortcuts_config = ShortcutsConfig(
+                keyboard=keyboard_data,
+                gpio=gpio_bindings,
+                rotary_encoders=rotary_encoder_bindings,
+            )
+
+            lock_delay = _safe_bool(data.get("lock_delay"), False)
+            lock_feedback = _safe_bool(data.get("lock_feedback"), False)
+            lock_pitch = _safe_bool(data.get("lock_pitch"), False)
+            knob_order_list = data.get(
+                "knob_order", ["DLY-A", "DLY-B", "FBK-A", "FBK-B"]
+            )
+            if isinstance(knob_order_list, list) and all(
+                isinstance(name, str) for name in knob_order_list
+            ):
                 knob_order = tuple(knob_order_list)
-                theme_mode = data.get("theme_mode", "system")
+            else:
+                knob_order = ("DLY-A", "DLY-B", "FBK-A", "FBK-B")
+            theme_mode = _safe_str(data.get("theme_mode"), "system")
+            if theme_mode not in ("system", "light", "dark", "darker", "crazy"):
+                theme_mode = "system"
 
-                self.load_error = None
-                return AppConfig(
-                    audio=audio_config,
-                    shortcuts=shortcuts_config,
-                    lock_delay=lock_delay,
-                    lock_feedback=lock_feedback,
-                    lock_pitch=lock_pitch,
-                    knob_order=knob_order,
-                    theme_mode=theme_mode,
-                )
+            self.load_error = None
+            return AppConfig(
+                audio=audio_config,
+                shortcuts=shortcuts_config,
+                lock_delay=lock_delay,
+                lock_feedback=lock_feedback,
+                lock_pitch=lock_pitch,
+                knob_order=knob_order,
+                theme_mode=theme_mode,
+            )
         except Exception as e:
             logging.error(f"Failed to load config from {self.config_path}: {e}")
             self.load_error = str(e)

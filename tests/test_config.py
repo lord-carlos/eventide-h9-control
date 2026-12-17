@@ -148,6 +148,70 @@ def test_partial_audio_config_uses_defaults(tmp_path: Path) -> None:
     assert config.audio.min_bpm == 90.0
 
 
+def test_load_reads_utf8_config(tmp_path: Path) -> None:
+    path = tmp_path / "config.json"
+    path.write_text(
+        json.dumps(
+            {
+                "shortcuts": {
+                    "gpio": {
+                        "next_preset": {
+                            "pin": 17,
+                            "modifier_name": "táp",
+                        }
+                    }
+                }
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    config = ConfigManager(path).config
+
+    assert config.shortcuts.gpio["next_preset"].modifier_name == "táp"
+
+
+def test_wrong_typed_fields_fall_back_to_defaults_without_crashing(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "config.json"
+    path.write_text(
+        json.dumps(
+            {
+                "audio": {
+                    "input_device_id": "device-3",
+                    "input_channels": "stereo",
+                    "auto_bpm_mode": 7,
+                    "selected_channels": "left/right",
+                    "min_bpm": "fast",
+                    "max_bpm": None,
+                },
+                "shortcuts": {"keyboard": {"next_preset": "Right"}},
+                "lock_delay": "yes",
+                "knob_order": "DLY-A",
+                "theme_mode": 123,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    manager = ConfigManager(path)
+    config = manager.config
+
+    assert manager.load_error is None
+    assert config.audio.input_device_id is None
+    assert config.audio.input_channels == 1
+    assert config.audio.auto_bpm_mode == "manual"
+    assert config.audio.selected_channels == [0, 1]
+    assert config.audio.min_bpm == 90.0
+    assert config.audio.max_bpm == 150.0
+    assert config.shortcuts.keyboard == ShortcutsConfig.default().keyboard
+    assert config.lock_delay is False
+    assert config.knob_order == ("DLY-A", "DLY-B", "FBK-A", "FBK-B")
+    assert config.theme_mode == "system"
+
+
 def test_save_to_unwritable_path_does_not_raise(tmp_path: Path) -> None:
     manager = ConfigManager(tmp_path)
     manager.theme_mode = "dark"
