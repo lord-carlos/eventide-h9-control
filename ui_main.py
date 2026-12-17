@@ -107,6 +107,8 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    if args.midi_channel < 0 or args.midi_channel > 15:
+        parser.error("--midi-channel must be between 0 and 15")
     if args.exit_after_screenshot and args.screenshot is None:
         parser.error("--exit-after-screenshot requires --screenshot")
     if args.screenshot_delay_ms < 0:
@@ -160,19 +162,19 @@ def main() -> None:
         worker.prev_preset, QtCore.Qt.ConnectionType.QueuedConnection
     )
     window.dashboard.jump_to_preset_1_requested.connect(
-        lambda: worker.jump_to_preset(0), QtCore.Qt.ConnectionType.QueuedConnection
+        worker.jump_to_preset_1, QtCore.Qt.ConnectionType.QueuedConnection
     )
     window.dashboard.jump_to_preset_2_requested.connect(
-        lambda: worker.jump_to_preset(1), QtCore.Qt.ConnectionType.QueuedConnection
+        worker.jump_to_preset_2, QtCore.Qt.ConnectionType.QueuedConnection
     )
     window.dashboard.jump_to_preset_3_requested.connect(
-        lambda: worker.jump_to_preset(2), QtCore.Qt.ConnectionType.QueuedConnection
+        worker.jump_to_preset_3, QtCore.Qt.ConnectionType.QueuedConnection
     )
     window.dashboard.jump_to_preset_4_requested.connect(
-        lambda: worker.jump_to_preset(3), QtCore.Qt.ConnectionType.QueuedConnection
+        worker.jump_to_preset_4, QtCore.Qt.ConnectionType.QueuedConnection
     )
     window.dashboard.jump_to_preset_5_requested.connect(
-        lambda: worker.jump_to_preset(4), QtCore.Qt.ConnectionType.QueuedConnection
+        worker.jump_to_preset_5, QtCore.Qt.ConnectionType.QueuedConnection
     )
 
     window.dashboard.adjust_knob_requested.connect(
@@ -184,6 +186,9 @@ def main() -> None:
     window.dashboard.all_knobs_requested.connect(window.show_knob_page)
     worker.all_knobs_requested.connect(
         window.show_knob_page, QtCore.Qt.ConnectionType.QueuedConnection
+    )
+    worker.settings_requested.connect(
+        window.show_settings_page, QtCore.Qt.ConnectionType.QueuedConnection
     )
     window.knobs.set_knob_requested.connect(
         worker.set_knob_value, QtCore.Qt.ConnectionType.QueuedConnection
@@ -238,7 +243,7 @@ def main() -> None:
             detector_was_running
             and beat_detector is not None
             and device_count > 0
-            and not beat_detector.running
+            and beat_detector.status_text != "Listening"
         ):
             window.settings.show_device_refresh_error(
                 "Devices refreshed, but the audio stream could not be restarted."
@@ -248,19 +253,47 @@ def main() -> None:
         refresh_audio_device_list, QtCore.Qt.ConnectionType.QueuedConnection
     )
 
-    # Reapply theme when settings change (hot reload)
+    # Reapply theme only when the theme setting actually changes (lock
+    # toggles also emit settings_changed).
+    current_theme_mode = config.theme_mode
+
     def reapply_theme() -> None:
+        nonlocal current_theme_mode
+        if config.theme_mode == current_theme_mode:
+            return
+        current_theme_mode = config.theme_mode
         apply_theme(app, config.theme_mode)
 
     window.settings.settings_changed.connect(
         reapply_theme, QtCore.Qt.ConnectionType.QueuedConnection
     )
 
-    app.aboutToQuit.connect(worker.shutdown)
+    def shutdown_worker() -> None:
+        """Run worker cleanup on its own thread before stopping the event loop.
+
+        ``worker.shutdown`` is a queued slot. Connecting it directly to
+        ``aboutToQuit`` races with ``thread.quit()``: the event loop can exit
+        before the queued slot runs, leaving the MIDI port and RX thread open.
+        A blocking invoke guarantees cleanup finishes on the worker thread.
+        """
+        if thread.isRunning():
+            try:
+                QtCore.QMetaObject.invokeMethod(
+                    worker,
+                    "shutdown",
+                    QtCore.Qt.ConnectionType.BlockingQueuedConnection,
+                )
+            except RuntimeError:
+                logger.exception("Could not invoke worker shutdown on worker thread")
+                worker.shutdown()
+        else:
+            worker.shutdown()
+        thread.quit()
+        thread.wait(2000)
+
     if beat_detector is not None:
         app.aboutToQuit.connect(beat_detector.stop)
-    app.aboutToQuit.connect(thread.quit)
-    app.aboutToQuit.connect(lambda: thread.wait(2000))
+    app.aboutToQuit.connect(shutdown_worker)
 
     thread.start()
 

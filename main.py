@@ -114,6 +114,9 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    if args.midi_channel < 0 or args.midi_channel > 15:
+        parser.error("--midi-channel must be between 0 and 15")
+
     configure_logging(cli_level=args.log_level)
     logger = logging.getLogger("main")
 

@@ -16,6 +16,7 @@ from h9control.app.state import DashboardState, KnobBarState
 from h9control.app.h9_backend import H9Backend
 from h9control.app.preset_jump import PresetJump
 from h9control.domain.knob_control import (
+    is_timefactor_algorithm,
     knob_cc_number,
     midi_cc_from_raw,
     ordered_knob_names,
@@ -162,8 +163,10 @@ class H9DeviceWorker(BpmSyncMixin, QtCore.QObject):
     state_changed = QtCore.Signal(object)
     preset_change_detected = QtCore.Signal()
     # Emitted when a configured GPIO/rotary binding asks for the full-knob
-    # page. The UI layer owns page switching, so the worker only reports intent.
+    # page or Settings. The UI layer owns page switching, so the worker only
+    # reports intent.
     all_knobs_requested = QtCore.Signal()
+    settings_requested = QtCore.Signal()
 
     # Emitted by the RX thread when it dies (USB unplug, backend error); the
     # connected slot performs the teardown on the worker thread.
@@ -176,6 +179,7 @@ class H9DeviceWorker(BpmSyncMixin, QtCore.QObject):
     _gpio_connect_refresh_signal = QtCore.Signal()
     _gpio_sync_live_bpm_signal = QtCore.Signal()
     _gpio_all_knobs_signal = QtCore.Signal()
+    _gpio_settings_signal = QtCore.Signal()
     _gpio_adjust_bpm_signal = QtCore.Signal(int)
     _gpio_jump_to_preset_1_signal = QtCore.Signal()
     _gpio_jump_to_preset_2_signal = QtCore.Signal()
@@ -270,12 +274,13 @@ class H9DeviceWorker(BpmSyncMixin, QtCore.QObject):
         self._gpio_connect_refresh_signal.connect(self.connect_or_refresh)
         self._gpio_sync_live_bpm_signal.connect(self.sync_live_bpm)
         self._gpio_all_knobs_signal.connect(self.all_knobs_requested.emit)
+        self._gpio_settings_signal.connect(self.settings_requested.emit)
         self._gpio_adjust_bpm_signal.connect(self.adjust_bpm)
-        self._gpio_jump_to_preset_1_signal.connect(lambda: self.jump_to_preset(0))
-        self._gpio_jump_to_preset_2_signal.connect(lambda: self.jump_to_preset(1))
-        self._gpio_jump_to_preset_3_signal.connect(lambda: self.jump_to_preset(2))
-        self._gpio_jump_to_preset_4_signal.connect(lambda: self.jump_to_preset(3))
-        self._gpio_jump_to_preset_5_signal.connect(lambda: self.jump_to_preset(4))
+        self._gpio_jump_to_preset_1_signal.connect(self.jump_to_preset_1)
+        self._gpio_jump_to_preset_2_signal.connect(self.jump_to_preset_2)
+        self._gpio_jump_to_preset_3_signal.connect(self.jump_to_preset_3)
+        self._gpio_jump_to_preset_4_signal.connect(self.jump_to_preset_4)
+        self._gpio_jump_to_preset_5_signal.connect(self.jump_to_preset_5)
 
     def _setup_gpio_bindings(self) -> None:
         """Load GPIO bindings from config and wire them to Qt signals.
@@ -304,6 +309,7 @@ class H9DeviceWorker(BpmSyncMixin, QtCore.QObject):
             "connect_refresh": lambda: self._gpio_connect_refresh_signal.emit(),
             "sync_live_bpm": lambda: self._gpio_sync_live_bpm_signal.emit(),
             "show_all_knobs": lambda: self._gpio_all_knobs_signal.emit(),
+            "settings": lambda: self._gpio_settings_signal.emit(),
             "adjust_bpm_up": lambda: self._gpio_adjust_bpm_signal.emit(1),
             "adjust_bpm_down": lambda: self._gpio_adjust_bpm_signal.emit(-1),
             "adjust_knob_1_up": lambda: self._gpio_adjust_knob_slot_signal.emit(0, 1),
@@ -472,6 +478,26 @@ class H9DeviceWorker(BpmSyncMixin, QtCore.QObject):
     def prev_preset(self) -> None:
         self._change_preset(delta=-1)
 
+    @QtCore.Slot()
+    def jump_to_preset_1(self) -> None:
+        self.jump_to_preset(0)
+
+    @QtCore.Slot()
+    def jump_to_preset_2(self) -> None:
+        self.jump_to_preset(1)
+
+    @QtCore.Slot()
+    def jump_to_preset_3(self) -> None:
+        self.jump_to_preset(2)
+
+    @QtCore.Slot()
+    def jump_to_preset_4(self) -> None:
+        self.jump_to_preset(3)
+
+    @QtCore.Slot()
+    def jump_to_preset_5(self) -> None:
+        self.jump_to_preset(4)
+
     @QtCore.Slot(int)
     def jump_to_preset(self, program: int) -> None:
         if self._transport is None:
@@ -486,23 +512,7 @@ class H9DeviceWorker(BpmSyncMixin, QtCore.QObject):
             self._schedule_state_refresh()
         except Exception as exc:
             self._logger.exception("Preset jump failed")
-            prev = self._last_state
-            self._emit_state(
-                DashboardState(
-                    connected=prev.connected,
-                    status_text=f"Preset jump failed: {exc}",
-                    preset_number=prev.preset_number,
-                    preset_name=prev.preset_name,
-                    algorithm_name=prev.algorithm_name,
-                    algorithm_key=prev.algorithm_key,
-                    bpm=prev.bpm,
-                    knobs=prev.knobs,
-                    all_knobs=prev.all_knobs,
-                    lock_delay=self._config.lock_delay,
-                    lock_feedback=self._config.lock_feedback,
-                    lock_pitch=self._config.lock_pitch,
-                )
-            )
+            self._handle_send_failure("Preset jump", exc)
 
     @QtCore.Slot(str, int)
     def adjust_knob(self, knob_name: str, delta: int) -> None:
@@ -518,7 +528,8 @@ class H9DeviceWorker(BpmSyncMixin, QtCore.QObject):
             return
 
         for knob in self._knobs_to_adjust(name):
-            self._adjust_single_knob(knob, delta)
+            if not self._adjust_single_knob(knob, delta):
+                break
 
         self._emit_state(self._state_with_overrides())
 
@@ -532,7 +543,8 @@ class H9DeviceWorker(BpmSyncMixin, QtCore.QObject):
 
         target = max(0, min(127, int(cc_value)))
         for knob in self._knobs_to_adjust(name):
-            self._set_single_knob(knob, target)
+            if not self._set_single_knob(knob, target):
+                break
 
         self._emit_state(self._state_with_overrides())
 
@@ -584,8 +596,8 @@ class H9DeviceWorker(BpmSyncMixin, QtCore.QObject):
                 return int(knob.raw_value)
         return None
 
-    def _adjust_single_knob(self, name: str, delta: int) -> None:
-        """Adjust a single knob and send MIDI CC."""
+    def _adjust_single_knob(self, name: str, delta: int) -> bool:
+        """Adjust a single knob and send MIDI CC. Returns True when sent."""
         algo_key = (self._last_state.algorithm_key or "").upper()
 
         self._logger.debug(
@@ -595,14 +607,9 @@ class H9DeviceWorker(BpmSyncMixin, QtCore.QObject):
         current_raw = self._current_knob_raw(name)
         if current_raw is None:
             self._logger.warning(f"Could not find current value for knob '{name}'")
-            return
+            return False
 
-        if name in {"DLY-A", "DLY-B"} and algo_key in {
-            "DIGDLY",
-            "VNTAGE",
-            "TAPE",
-            "MODDLY",
-        }:
+        if name in {"DLY-A", "DLY-B"} and is_timefactor_algorithm(algo_key):
             new_raw = step_timefactor_delay_note_raw(current_raw, delta=delta)
         else:
             # Coarse stepping for other knobs.
@@ -615,19 +622,21 @@ class H9DeviceWorker(BpmSyncMixin, QtCore.QObject):
                 ),
             )
 
-        self._set_single_knob(name, midi_cc_from_raw(new_raw))
+        return self._set_single_knob(name, midi_cc_from_raw(new_raw))
 
-    def _set_single_knob(self, name: str, cc_value: int) -> None:
-        """Send one CC value for a knob and record the resulting override."""
+    def _set_single_knob(self, name: str, cc_value: int) -> bool:
+        """Send one CC value and record the override on the 7-bit CC grid.
+
+        Storing the raw 14-bit value would leave the UI showing a value the
+        device does not have, and repeated small adjustments would never
+        converge. Only record the override after a successful send so a
+        disconnected pedal never makes the UI show a value it never received.
+        """
         cc_value = max(0, min(127, int(cc_value)))
-        self._send_knob_cc(name, cc_value)
-
-        # Store the override on the 7-bit grid the device actually received.
-        # Storing the raw 14-bit value would leave the UI showing a value the
-        # device does not have, and repeated small adjustments would never
-        # converge. When nothing was sent (no transport/unmapped knob) the
-        # same CC value is used so overrides stay on one consistent grid.
+        if not self._send_knob_cc(name, cc_value):
+            return False
         self._knob_overrides[name] = raw_from_midi_cc(cc_value)
+        return True
 
     def _send_knob_cc(self, name: str, cc_value: int) -> bool:
         """Send a knob CC. Returns True when it was actually written."""
@@ -642,8 +651,9 @@ class H9DeviceWorker(BpmSyncMixin, QtCore.QObject):
         # Effect knobs are controlled via MIDI CC. The 0x200 SysEx keys are
         # system-variable byte parameters, not current preset knob values.
         # See `h9control.domain.knob_control` for the CC mapping.
-        if self._transport is None:
-            self._connect()
+        # Do not auto-connect here: a touchscreen slider drag emits repeatedly
+        # and each synchronous connect attempt could block for seconds. The
+        # connection supervisor owns retries.
         if self._transport is None:
             self._logger.warning(f"Cannot send CC for '{name}': not connected")
             return False
@@ -654,13 +664,16 @@ class H9DeviceWorker(BpmSyncMixin, QtCore.QObject):
                 value=cc_value,
                 channel=self._midi_channel,
             )
-        except Exception:
+        except Exception as exc:
             self._logger.exception(
                 "Failed to send CC for knob %s (CC=%d, value=%d)",
                 name,
                 cc_number,
                 cc_value,
             )
+            # A CC write failure means the handle is dead; report the loss
+            # instead of silently keeping a green connected state.
+            self._handle_send_failure("Knob change", exc)
             return False
         return True
 
@@ -1076,23 +1089,19 @@ class H9DeviceWorker(BpmSyncMixin, QtCore.QObject):
             self._schedule_state_refresh()
         except Exception as exc:
             self._logger.exception("Program change failed")
-            prev = self._last_state
-            self._emit_state(
-                DashboardState(
-                    connected=prev.connected,
-                    status_text=f"Program change failed: {exc}",
-                    preset_number=prev.preset_number,
-                    preset_name=prev.preset_name,
-                    algorithm_name=prev.algorithm_name,
-                    algorithm_key=prev.algorithm_key,
-                    bpm=prev.bpm,
-                    knobs=prev.knobs,
-                    all_knobs=prev.all_knobs,
-                    lock_delay=self._config.lock_delay,
-                    lock_feedback=self._config.lock_feedback,
-                    lock_pitch=self._config.lock_pitch,
-                )
+            self._handle_send_failure("Program change", exc)
+
+    def _handle_send_failure(self, action: str, exc: BaseException) -> None:
+        """Route a transport write failure through the loss path when live."""
+        if self._connection_state is ConnectionState.CONNECTED:
+            self._on_connection_lost(str(exc))
+            return
+        self._emit_state(
+            self._state_from_prev(
+                connected=self._last_state.connected,
+                status_text=f"{action} failed: {exc}",
             )
+        )
 
     def _schedule_state_refresh(self) -> None:
         """Schedule the post-preset-change refresh instead of blocking.
@@ -1135,7 +1144,6 @@ class H9DeviceWorker(BpmSyncMixin, QtCore.QObject):
         self._refresh_state()
 
     def _emit_state(self, state: DashboardState) -> None:
-        # self._logger.debug(f"_emit_state called: {state}")
         # Always update live_bpm in state if available, and check for auto-sync
         if self._live_bpm is not None:
             state = dataclasses.replace(state, live_bpm=self._live_bpm)
@@ -1143,6 +1151,14 @@ class H9DeviceWorker(BpmSyncMixin, QtCore.QObject):
             new_bpm = self._check_auto_bpm_sync()
             if new_bpm is not None:
                 state = dataclasses.replace(state, bpm=float(new_bpm))
+            # Auto-sync can hit a dead transport and publish a disconnected
+            # state via `_on_connection_lost`. Never overwrite that truthful
+            # state with the stale connected snapshot we started from.
+            if (
+                state.connected
+                and self._connection_state is not ConnectionState.CONNECTED
+            ):
+                return
         self._last_state = state
         self.state_changed.emit(state)
 
@@ -1161,9 +1177,6 @@ class H9DeviceWorker(BpmSyncMixin, QtCore.QObject):
 
     def _state_with_overrides(self) -> DashboardState:
         prev = self._last_state
-        if not prev.knobs and not prev.all_knobs:
-            return prev
-
         return DashboardState(
             connected=prev.connected,
             status_text=prev.status_text,
@@ -1235,6 +1248,11 @@ class H9DeviceWorker(BpmSyncMixin, QtCore.QObject):
                 self._report_rx_failure(connection_id, stop_event, str(exc))
                 break
 
+            if stop_event.is_set() or connection_id != self._connection_id:
+                # Teardown or a new connection superseded this RX loop while
+                # receive_pending() was in flight: never touch the new link.
+                break
+
             has_traffic = bool(msgs)
             for msg in msgs:
                 frame = decode_eventide_sysex(msg)
@@ -1245,7 +1263,9 @@ class H9DeviceWorker(BpmSyncMixin, QtCore.QObject):
                 if frame.device_id not in (0, self._connected_device_id):
                     continue
 
-                claimed = self._try_deliver_to_waiters(frame)
+                claimed = self._try_deliver_to_waiters(
+                    frame, connection_id=connection_id
+                )
                 if (
                     not claimed
                     and not self._event_refresh_in_progress
@@ -1318,8 +1338,14 @@ class H9DeviceWorker(BpmSyncMixin, QtCore.QObject):
             self._logger.debug("Port presence check failed", exc_info=True)
             return True
 
-    def _try_deliver_to_waiters(self, frame: SysexFrame) -> bool:
-        current_id = self._connection_id
+    def _try_deliver_to_waiters(
+        self, frame: SysexFrame, *, connection_id: int | None = None
+    ) -> bool:
+        current_id = self._connection_id if connection_id is None else connection_id
+        if current_id != self._connection_id:
+            # A delayed frame from an old connection must not cancel or
+            # satisfy the current connection's waiters.
+            return False
         with self._waiters_lock:
             for waiter in list(self._waiters):
                 if waiter.connection_id != current_id:

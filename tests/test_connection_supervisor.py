@@ -47,6 +47,8 @@ class FakeH9Transport:
         self._device = device
         self.rx_error: Exception | None = None
         self.send_error: Exception | None = None
+        self.cc_error: Exception | None = None
+        self.pc_error: Exception | None = None
         self.present = True
         self.closed = False
         # Swallow requests so the worker times out.
@@ -96,9 +98,13 @@ class FakeH9Transport:
         self._device.send_sysex(framed_or_unframed)
 
     def send_program_change(self, program: int, channel: int = 0) -> None:
+        if self.pc_error is not None:
+            raise self.pc_error
         self._device.send_program_change(program, channel)
 
     def send_control_change(self, control: int, value: int, channel: int = 0) -> None:
+        if self.cc_error is not None:
+            raise self.cc_error
         self._device.send_control_change(control, value, channel)
 
 
@@ -421,6 +427,36 @@ def test_on_connection_lost_is_idempotent(harness: Harness) -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_knob_adjust_while_disconnected_does_not_attempt_reconnect(
+    harness: Harness,
+) -> None:
+    worker = harness.worker
+    assert worker._attempt_connect() is True
+    worker._on_connection_lost("USB unplugged")
+    attempts_before = harness.open_attempts
+    harness.open_error = RuntimeError("still gone")
+
+    worker.adjust_knob("DLY-A", 1)
+
+    assert harness.open_attempts == attempts_before
+    assert worker._knob_overrides == {}
+    assert worker._last_state.connected is False
+
+
+def test_stale_connection_frame_does_not_cancel_current_waiters(
+    harness: Harness,
+) -> None:
+    worker = harness.worker
+    assert worker._attempt_connect() is True
+    fresh = _register_waiter(worker)
+    stale_id = worker._connection_id - 1
+    frame = _frame(H9SysexCodes.SYSEXC_TJ_PROGRAM_DUMP, b"payload")
+
+    assert worker._try_deliver_to_waiters(frame, connection_id=stale_id) is False
+    assert fresh in worker._waiters
+    fresh.raise_if_cancelled()  # must not be cancelled by an old frame
+
+
 def test_stale_connection_id_frame_is_not_delivered(harness: Harness) -> None:
     worker = harness.worker
     assert worker._attempt_connect() is True
@@ -557,6 +593,66 @@ def test_send_failure_takes_loss_path(harness: Harness) -> None:
     harness.transport.send_error = RuntimeError("USB write failed")
 
     worker._refresh_state()
+
+    assert worker._connection_state is ConnectionState.RECONNECTING
+    assert worker._last_state.connected is False
+    assert worker._last_state.status_text == "Disconnected: USB write failed"
+
+
+def test_auto_bpm_sync_send_failure_is_not_overwritten_by_stale_state(
+    harness: Harness,
+) -> None:
+    worker = harness.worker
+    assert worker._attempt_connect() is True
+    worker._config.auto_bpm_mode = "continuous"
+    states = []
+    worker.state_changed.connect(states.append)
+    harness.transport.send_error = RuntimeError("USB write failed")
+
+    worker.update_live_bpm(140.0)
+
+    assert worker._connection_state is ConnectionState.RECONNECTING
+    assert worker._last_state.connected is False
+    assert worker._last_state.status_text == "Disconnected: USB write failed"
+    # The truthful disconnected state must be the last one the UI sees.
+    assert states[-1].connected is False
+    assert states[-1].status_text == "Disconnected: USB write failed"
+
+
+def test_knob_cc_send_failure_takes_loss_path_without_fake_override(
+    harness: Harness,
+) -> None:
+    worker = harness.worker
+    assert worker._attempt_connect() is True
+    harness.transport.cc_error = RuntimeError("USB write failed")
+
+    worker.adjust_knob("DLY-A", 1)
+
+    assert worker._connection_state is ConnectionState.RECONNECTING
+    assert worker._last_state.connected is False
+    assert worker._last_state.status_text == "Disconnected: USB write failed"
+    assert "DLY-A" not in worker._knob_overrides
+
+
+def test_program_change_send_failure_takes_loss_path(harness: Harness) -> None:
+    worker = harness.worker
+    assert worker._attempt_connect() is True
+    harness.transport.pc_error = RuntimeError("USB write failed")
+
+    worker.next_preset()
+
+    assert worker._connection_state is ConnectionState.RECONNECTING
+    assert worker._last_state.connected is False
+    assert worker._last_state.status_text == "Disconnected: USB write failed"
+    assert worker._last_state.preset_name == "PRISTINE DIGITAL"
+
+
+def test_jump_send_failure_takes_loss_path(harness: Harness) -> None:
+    worker = harness.worker
+    assert worker._attempt_connect() is True
+    harness.transport.pc_error = RuntimeError("USB write failed")
+
+    worker.jump_to_preset(2)
 
     assert worker._connection_state is ConnectionState.RECONNECTING
     assert worker._last_state.connected is False

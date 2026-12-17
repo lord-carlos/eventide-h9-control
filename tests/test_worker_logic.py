@@ -239,6 +239,21 @@ def test_jump_to_preset(sim_worker: H9DeviceWorker) -> None:
     assert sim_worker._last_state.preset_number == 3
 
 
+def test_numbered_jump_slots_target_expected_presets(
+    sim_worker: H9DeviceWorker,
+) -> None:
+    sim_worker.connect_or_refresh()
+    for slot, expected_number in (
+        (sim_worker.jump_to_preset_1, 1),
+        (sim_worker.jump_to_preset_2, 2),
+        (sim_worker.jump_to_preset_3, 3),
+        (sim_worker.jump_to_preset_4, 4),
+        (sim_worker.jump_to_preset_5, 1),  # simulator wraps after 4 presets
+    ):
+        slot()
+        assert sim_worker._last_state.preset_number == expected_number
+
+
 # ---------------------------------------------------------------------------
 # BPM handling
 # ---------------------------------------------------------------------------
@@ -306,6 +321,37 @@ def test_live_bpm_persists_across_refresh(sim_worker: H9DeviceWorker) -> None:
     sim_worker.update_live_bpm(138.4)
     sim_worker.adjust_bpm(1)
     assert sim_worker._last_state.live_bpm == 138.4
+
+
+def test_live_bpm_clears_even_without_a_knob_snapshot(
+    sim_worker: H9DeviceWorker,
+) -> None:
+    # Before the first preset load there are no knobs; clearing live BPM must
+    # still update the state instead of returning the previous snapshot.
+    sim_worker.update_live_bpm(120.0)
+    assert sim_worker._last_state.live_bpm == 120.0
+
+    sim_worker.update_live_bpm(-1.0)
+    assert sim_worker._last_state.live_bpm is None
+
+
+def test_refresh_ui_state_updates_lock_flags_without_knobs(
+    sim_worker: H9DeviceWorker, config: ConfigManager
+) -> None:
+    config.lock_delay = True
+    sim_worker.refresh_ui_state()
+    assert sim_worker._last_state.lock_delay is True
+
+
+def test_gpio_settings_action_emits_settings_request(
+    sim_worker: H9DeviceWorker,
+) -> None:
+    requested: list[bool] = []
+    sim_worker.settings_requested.connect(lambda: requested.append(True))
+
+    sim_worker._gpio_settings_signal.emit()
+
+    assert requested == [True]
 
 
 # ---------------------------------------------------------------------------
