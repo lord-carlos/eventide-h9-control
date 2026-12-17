@@ -49,7 +49,7 @@ def _make_tile_style() -> str:
     return """
         QFrame#knob-tile {
             background-color: palette(window);
-            border: 1px solid #384550;
+            border: 1px solid palette(dark);
             border-radius: 8px;
         }
         QFrame#knob-tile QLabel {
@@ -59,7 +59,7 @@ def _make_tile_style() -> str:
             color: #7f8992;
         }
         QLabel#knob-name {
-            color: #9aa5af;
+            color: palette(mid);
         }
         QLabel#knob-name:disabled {
             color: #7f8992;
@@ -76,7 +76,7 @@ def _make_tile_style() -> str:
         QPushButton#knob-step-button {
             color: palette(button-text);
             background-color: palette(button);
-            border: 1px solid palette(mid);
+            border: 1px solid palette(dark);
             border-radius: 7px;
             padding: 4px;
         }
@@ -89,7 +89,7 @@ def _make_tile_style() -> str:
         }
         QSlider::groove:horizontal {
             height: 14px;
-            background: #3d454d;
+            background: palette(dark);
             border-radius: 7px;
         }
         QSlider::sub-page:horizontal {
@@ -230,8 +230,18 @@ class _KnobTile(QtWidgets.QFrame):
         *,
         algorithm_key: str | None,
         enabled: bool = True,
+        locked: bool = False,
     ) -> None:
         """Render one knob; None disables the tile (no data for the slot)."""
+        if self._dragging and (
+            knob is None
+            or knob.name != self._knob_name
+            or algorithm_key != self._algorithm_key
+        ):
+            # The tile now represents a different knob/preset: discard the
+            # in-flight drag so its stale CC cannot be sent under a new name.
+            self._cancel_drag()
+
         self._algorithm_key = algorithm_key
         self._updating = True
         try:
@@ -247,21 +257,26 @@ class _KnobTile(QtWidgets.QFrame):
 
             self._knob_name = knob.name
             self._name_label.setText(knob.name)
-            self._value_label.setText(
-                knob.pretty if knob.pretty is not None else f"{knob.percent}%"
-            )
-
-            cc = midi_cc_from_raw(knob.raw_value)
-            self._cc_value = cc
-            # Never fight the finger: a slider being dragged keeps its value
-            # until release, even if a refresh lands in between.
+            # Never fight the finger: a slider being dragged keeps both its
+            # value and its live label until release, even if a refresh lands
+            # in between.
             if not self._dragging:
+                self._value_label.setText(
+                    knob.pretty if knob.pretty is not None else f"{knob.percent}%"
+                )
+                cc = midi_cc_from_raw(knob.raw_value)
+                self._cc_value = cc
                 self._slider.setValue(cc)
 
             self.setEnabled(enabled)
-            self._lock_badge.setVisible(not enabled)
+            self._lock_badge.setVisible(locked)
         finally:
             self._updating = False
+
+    def _cancel_drag(self) -> None:
+        self._dragging = False
+        self._send_timer.stop()
+        self._pending_cc = None
 
     # ------------------------------------------------------------------
     # Interaction
@@ -280,7 +295,12 @@ class _KnobTile(QtWidgets.QFrame):
         self._cc_value = value
         self._pending_cc = value
         self._value_label.setText(self._format_cc(value))
-        self._send_timer.start()
+        # Leading-edge throttle: keep one timer running while the finger is
+        # moving and send the latest value when it expires (instead of
+        # restarting the timer on every tick, which would send nothing until
+        # release on a steady stream of move events).
+        if not self._send_timer.isActive():
+            self._send_timer.start()
 
     def _flush_pending(self) -> None:
         self._send_timer.stop()
@@ -342,6 +362,14 @@ class KnobPageWidget(QtWidgets.QWidget):
         self._title = QtWidgets.QLabel("ALL KNOBS")
         self._title.setFont(title_font)
 
+        self._preset_name_label = QtWidgets.QLabel("—")
+        preset_name_font = QtGui.QFont(header_font)
+        preset_name_font.setPointSize(16)
+        preset_name_font.setBold(True)
+        self._preset_name_label.setFont(preset_name_font)
+        self._preset_name_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignRight)
+        self._preset_name_label.setMaximumWidth(560)
+
         self._preset_label = QtWidgets.QLabel("P---")
         self._preset_label.setFont(header_font)
         self._preset_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignRight)
@@ -357,6 +385,7 @@ class KnobPageWidget(QtWidgets.QWidget):
         status_font.setPointSize(_FONT_SIZE_STATUS)
         self._status_label.setFont(status_font)
         self._status_label.setStyleSheet("color: #9aa5af;")
+        self._status_label.setMaximumWidth(520)
         self._status_label.setAlignment(
             QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter
         )
@@ -367,6 +396,7 @@ class KnobPageWidget(QtWidgets.QWidget):
         top_bar.addWidget(self._btn_back)
         top_bar.addWidget(self._title)
         top_bar.addStretch(1)
+        top_bar.addWidget(self._preset_name_label)
         top_bar.addWidget(self._preset_label)
 
         info_bar = QtWidgets.QHBoxLayout()
@@ -414,6 +444,12 @@ class KnobPageWidget(QtWidgets.QWidget):
             """
         )
         self._scroll_handler = TouchScrollHandler(scroll_area)
+        # Touch drags are handled natively by QScroller; mouse drags by the
+        # TouchScrollHandler above (touch events suppress mouse synthesis).
+        QtWidgets.QScroller.grabGesture(
+            scroll_area.viewport(),
+            QtWidgets.QScroller.ScrollerGestureType.TouchGesture,
+        )
 
         content = QtWidgets.QWidget()
         grid = QtWidgets.QGridLayout(content)
@@ -451,7 +487,7 @@ class KnobPageWidget(QtWidgets.QWidget):
             QPushButton#knob-back-button {
                 color: palette(button-text);
                 background-color: palette(button);
-                border: 1px solid palette(mid);
+                border: 1px solid palette(dark);
                 border-radius: 7px;
                 padding: 6px;
             }
@@ -473,16 +509,37 @@ class KnobPageWidget(QtWidgets.QWidget):
             self._preset_label.setText("P---")
         else:
             self._preset_label.setText(f"P{state.preset_number:03d}")
+        preset_name = state.preset_name or "—"
+        self._preset_name_label.setText(
+            QtGui.QFontMetrics(self._preset_name_label.font()).elidedText(
+                preset_name,
+                QtCore.Qt.TextElideMode.ElideRight,
+                self._preset_name_label.maximumWidth(),
+            )
+        )
 
         self._algorithm_label.setText(
             human_algorithm_name(state.algorithm_key, state.algorithm_name)
         )
-        self._status_label.setText(state.status_text or "")
+        status_text = state.status_text or ""
+        self._status_label.setText(
+            QtGui.QFontMetrics(self._status_label.font()).elidedText(
+                status_text,
+                QtCore.Qt.TextElideMode.ElideRight,
+                self._status_label.maximumWidth(),
+            )
+        )
 
         for index, tile in enumerate(self._tiles):
             knob = knobs[index] if index < len(knobs) else None
-            enabled = knob is not None and self._is_knob_enabled(state, knob.name)
-            tile.apply_state(knob, algorithm_key=state.algorithm_key, enabled=enabled)
+            locked = knob is not None and not self._is_knob_enabled(state, knob.name)
+            enabled = knob is not None and state.connected and not locked
+            tile.apply_state(
+                knob,
+                algorithm_key=state.algorithm_key,
+                enabled=enabled,
+                locked=locked,
+            )
 
     @staticmethod
     def _is_knob_enabled(state: DashboardState, knob_name: str) -> bool:

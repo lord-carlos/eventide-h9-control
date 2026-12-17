@@ -193,22 +193,22 @@ class _LabeledProgress(QtWidgets.QWidget):
             self._raw_value.setText("")
             self.setToolTip(f"{name}: {display_value}")
 
-    def set_enabled(self, enabled: bool) -> None:
-        """Enable or disable the widget (grayed out when disabled)."""
+    def set_enabled(self, enabled: bool, *, locked: bool = False) -> None:
+        """Enable/disable the widget; `locked` shows the LOCKED badge."""
         self.setEnabled(enabled)
-        self._lock_badge.setVisible(not enabled)
+        self._lock_badge.setVisible(locked)
         radius = _PROGRESS_BAR_HEIGHT // 2
         if enabled:
             self._label.setStyleSheet("")
             self._value.setStyleSheet("color: palette(highlight);")
             self._raw_value.setStyleSheet("color: #77818b;")
-            background = "palette(mid)"
+            background = "palette(alternate-base)"
             chunk = "palette(highlight)"
         else:
             self._label.setStyleSheet("color: #7f8992;")
             self._value.setStyleSheet("color: #7f8992;")
             self._raw_value.setStyleSheet("color: #58616a;")
-            background = "#3d454d"
+            background = "palette(alternate-base)"
             chunk = "#68727c"
 
         self._bar.setStyleSheet(
@@ -489,24 +489,24 @@ class DashboardWidget(QtWidgets.QWidget):
             """
             QFrame#preset-panel {
                 background-color: palette(window);
-                border: 1px solid #384550;
+                border: 1px solid palette(dark);
                 border-radius: 8px;
             }
             QFrame#section-line {
-                color: #4d5964;
-                background-color: #4d5964;
+                color: palette(dark);
+                background-color: palette(dark);
                 min-height: 1px;
                 max-height: 1px;
                 border: 0;
             }
             QLabel#current-label, QLabel#algorithm-key, QLabel#metric-title {
-                color: #9aa5af;
+                color: palette(mid);
             }
             QLabel#algorithm-name {
                 color: palette(highlight);
             }
             QLabel#header-preset {
-                color: #f2f5f7;
+                color: palette(window-text);
             }
             QPushButton#status-dot {
                 border: none;
@@ -517,7 +517,7 @@ class DashboardWidget(QtWidgets.QWidget):
             QPushButton#nav-button, QPushButton#metric-button {
                 color: palette(button-text);
                 background-color: palette(button);
-                border: 1px solid palette(mid);
+                border: 1px solid palette(dark);
                 border-radius: 7px;
                 padding: 6px;
             }
@@ -713,16 +713,18 @@ class DashboardWidget(QtWidgets.QWidget):
             knob = state.knobs[slot_index]
             name = knob.name
 
-            # Determine if this knob should be greyed out (secondary in locked pair)
-            enabled = True
-            if state.lock_delay and name == "DLY-B":
-                enabled = False
-            elif state.lock_feedback and name == "FBK-B":
-                enabled = False
-            elif state.lock_pitch and name == "PICH-B":
-                enabled = False
+            # Secondary knob of a locked pair is disabled and marked LOCKED;
+            # a disconnected snapshot is greyed out without the LOCKED badge.
+            locked = bool(
+                (state.lock_delay and name == "DLY-B")
+                or (state.lock_feedback and name == "FBK-B")
+                or (state.lock_pitch and name == "PICH-B")
+            )
+            enabled = state.connected and not locked
 
-            self._apply_knob(widget, knob, fallback_label=name, enabled=enabled)
+            self._apply_knob(
+                widget, knob, fallback_label=name, enabled=enabled, locked=locked
+            )
 
     @staticmethod
     def _apply_knob(
@@ -731,6 +733,7 @@ class DashboardWidget(QtWidgets.QWidget):
         *,
         fallback_label: str,
         enabled: bool = True,
+        locked: bool = False,
     ) -> None:
         if knob is None:
             widget.setVisible(False)
@@ -741,7 +744,7 @@ class DashboardWidget(QtWidgets.QWidget):
         pretty = getattr(knob, "pretty", None)
         raw_value = getattr(knob, "raw_value", None)
         widget.set_state(name=name, percent=percent, pretty=pretty, raw_value=raw_value)
-        widget.set_enabled(enabled)
+        widget.set_enabled(enabled, locked=locked)
 
 
 from h9control.app.ui.qt_knobs import KnobPageWidget
@@ -780,6 +783,10 @@ class MainWindow(QtWidgets.QMainWindow):
     def show_knob_page(self) -> None:
         """Public entry point for GPIO/rotary bindings owned by the worker."""
         self._show_knob_page()
+
+    def show_settings_page(self) -> None:
+        """Public entry point for GPIO/rotary bindings owned by the worker."""
+        self._show_settings()
 
     def _show_dashboard(self) -> None:
         self.stack.setCurrentWidget(self.dashboard)

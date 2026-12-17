@@ -145,6 +145,25 @@ def test_dashboard_marks_locked_secondary_knobs() -> None:
 
     assert widget._knob_slots[0]._lock_badge.isHidden()
     assert not widget._knob_slots[1]._lock_badge.isHidden()
+    assert not widget._knob_slots[1].isEnabled()
+    widget.deleteLater()
+    app.processEvents()
+
+
+def test_dashboard_greys_out_knobs_without_lock_badge_when_disconnected() -> None:
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    widget = DashboardWidget()
+    widget.apply_state(
+        DashboardState(
+            connected=False,
+            status_text="Disconnected: USB unplugged",
+            knobs=(KnobBarState("DLY-A", 50, 100),),
+        )
+    )
+
+    slot = widget._knob_slots[0]
+    assert slot.isEnabled() is False
+    assert slot._lock_badge.isHidden()
     widget.deleteLater()
     app.processEvents()
 

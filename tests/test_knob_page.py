@@ -64,6 +64,7 @@ def test_knob_page_renders_every_knob() -> None:
     assert len(page._tiles) == 10
     assert [tile.knob_name() for tile in page._tiles] == list(_KNOB_NAMES)
     assert page._preset_label.text() == "P042"
+    assert page._preset_name_label.text() == "PRISTINE DIGITAL"
     assert page._algorithm_label.text() == "DIGITAL DELAY"
     assert page._status_label.text() == "Simulated H9"
 
@@ -141,16 +142,44 @@ def test_slider_drag_survives_state_refresh() -> None:
 
     tile._slider.sliderPressed.emit()
     assert tile.is_dragging() is True
+    tile._slider.setValue(100)
+    assert tile._value_label.text() == "79%"
 
-    # A refresh landing mid-drag must not move the slider under the finger.
+    # A refresh landing mid-drag must not move the slider or its live label
+    # under the finger.
     page.apply_state(_state(all_knobs=_knob_states(MAX_KNOB_VALUE_14BIT)))
-    assert tile._slider.value() == original
+    assert tile._slider.value() == 100
+    assert tile._value_label.text() == "79%"
 
     tile._slider.sliderReleased.emit()
     assert tile.is_dragging() is False
 
     page.apply_state(_state(all_knobs=_knob_states(MAX_KNOB_VALUE_14BIT)))
     assert tile._slider.value() == 127
+
+    page.deleteLater()
+    app.processEvents()
+
+
+def test_slider_uses_a_single_running_throttle_timer() -> None:
+    app = _ensure_qapplication()
+    page = KnobPageWidget()
+    page.apply_state(_state())
+    sent: list[tuple[str, int]] = []
+    page.set_knob_requested.connect(lambda name, cc: sent.append((name, cc)))
+
+    tile = page._tiles[0]
+    tile._slider.setValue(100)
+    assert tile._send_timer.isActive() is True
+    assert sent == []
+
+    # Further movement updates the pending value while the throttle timer is
+    # still the one that will flush the latest value.
+    tile._slider.setValue(110)
+    assert tile._send_timer.isActive() is True
+    assert tile._pending_cc == 110
+    tile._flush_pending()
+    assert sent == [("MIX", 110)]
 
     page.deleteLater()
     app.processEvents()
@@ -180,6 +209,42 @@ def test_missing_knobs_are_disabled() -> None:
     assert page._tiles[3].isEnabled() is False
     assert page._tiles[3].knob_name() == ""
 
+    page.deleteLater()
+    app.processEvents()
+
+
+def test_disconnected_page_disables_tiles_without_lock_badge() -> None:
+    app = _ensure_qapplication()
+    page = KnobPageWidget()
+    page.apply_state(_state(connected=False))
+
+    assert page._tiles[0].isEnabled() is False
+    assert page._tiles[0]._lock_badge.isHidden()
+    page.deleteLater()
+    app.processEvents()
+
+
+def test_drag_is_discarded_when_tile_becomes_a_different_knob() -> None:
+    app = _ensure_qapplication()
+    page = KnobPageWidget()
+    page.apply_state(_state())
+    sent: list[tuple[str, int]] = []
+    page.set_knob_requested.connect(lambda name, cc: sent.append((name, cc)))
+
+    tile = page._tiles[2]  # DLY-A
+    tile._slider.sliderPressed.emit()
+    tile._slider.setValue(100)
+    assert tile._pending_cc == 100
+
+    new_names = tuple(f"NEW-{i}" for i in range(10))
+    new_knobs = tuple(
+        KnobBarState(name=name, percent=50, raw_value=0x4000) for name in new_names
+    )
+    page.apply_state(_state(all_knobs=new_knobs))
+
+    tile._slider.sliderReleased.emit()
+    assert sent == []
+    assert tile.knob_name() == "NEW-2"
     page.deleteLater()
     app.processEvents()
 

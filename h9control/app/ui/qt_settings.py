@@ -37,6 +37,14 @@ RADIO_BUTTON_STYLESHEET = """
 """
 
 
+def _ui_font(point_size: int, *, bold: bool = False) -> QtGui.QFont:
+    """Build a font from the application default family (not hard-coded Arial)."""
+    font = QtGui.QFont()
+    font.setPointSize(point_size)
+    font.setBold(bold)
+    return font
+
+
 def configure_combobox_for_touch(combo: QtWidgets.QComboBox) -> None:
     """Configure a combo box for touch-friendly dropdown interaction."""
     # Larger arrow button
@@ -47,7 +55,7 @@ def configure_combobox_for_touch(combo: QtWidgets.QComboBox) -> None:
     """)
 
     # Set larger font for dropdown items - this works across all platforms
-    view_font = QtGui.QFont("Arial", 24)
+    view_font = _ui_font(24)
     combo.setFont(view_font)
 
     # Configure the popup view for larger items
@@ -90,6 +98,12 @@ class TouchScrollHandler(QtCore.QObject):
 
         elif event.type() == QtCore.QEvent.Type.MouseMove:
             if self._dragging:
+                buttons = event.buttons()  # type: ignore[attr-defined]
+                if not (buttons & QtCore.Qt.MouseButton.LeftButton):
+                    # Release happened outside the viewport; stop dragging
+                    # instead of scrolling on subsequent hover moves.
+                    self._dragging = False
+                    return False
                 current_y = event.globalPosition().y()  # type: ignore
                 delta = self._last_y - current_y
 
@@ -171,8 +185,13 @@ class SettingsWidget(QtWidgets.QWidget):
         )
         scroll_area.grabGesture(QtCore.Qt.GestureType.PanGesture)
 
-        # Install drag-to-scroll handler for mouse/touch dragging
+        # Install drag-to-scroll handler for mouse drags, and native touch
+        # scrolling via QScroller (which handles real touch events).
         self._scroll_handler = TouchScrollHandler(scroll_area)
+        QtWidgets.QScroller.grabGesture(
+            scroll_area.viewport(),
+            QtWidgets.QScroller.ScrollerGestureType.TouchGesture,
+        )
         scroll_area.setStyleSheet("""
             QScrollArea {
                 border: none;
@@ -205,7 +224,7 @@ class SettingsWidget(QtWidgets.QWidget):
         # Config load status: hidden unless config.json failed to load
         self._config_status = QtWidgets.QLabel()
         self._config_status.setWordWrap(True)
-        self._config_status.setFont(QtGui.QFont("Arial", CONTROL_FONT_SIZE))
+        self._config_status.setFont(_ui_font(CONTROL_FONT_SIZE))
         self._config_status.hide()
 
         # Audio Device
@@ -215,7 +234,7 @@ class SettingsWidget(QtWidgets.QWidget):
         configure_combobox_for_touch(self._device_combo)
         self._device_refresh_status = QtWidgets.QLabel()
         self._device_refresh_status.setWordWrap(True)
-        self._device_refresh_status.setFont(QtGui.QFont("Arial", CONTROL_FONT_SIZE))
+        self._device_refresh_status.setFont(_ui_font(CONTROL_FONT_SIZE))
         self._device_refresh_status.setStyleSheet("color: #777777;")
         try:
             self._populate_devices()
@@ -227,7 +246,7 @@ class SettingsWidget(QtWidgets.QWidget):
         self._btn_refresh_devices = QtWidgets.QPushButton("Refresh")
         self._btn_refresh_devices.setMinimumHeight(COMBOBOX_MIN_HEIGHT)
         self._btn_refresh_devices.setMinimumWidth(120)
-        self._btn_refresh_devices.setFont(QtGui.QFont("Arial", CONTROL_FONT_SIZE))
+        self._btn_refresh_devices.setFont(_ui_font(CONTROL_FONT_SIZE))
         self._btn_refresh_devices.clicked.connect(
             self.audio_devices_refresh_requested.emit
         )
@@ -237,7 +256,7 @@ class SettingsWidget(QtWidgets.QWidget):
         device_row.addWidget(self._btn_refresh_devices)
 
         lbl_device = QtWidgets.QLabel("Audio Input Device:")
-        lbl_device.setFont(QtGui.QFont("Arial", 14))
+        lbl_device.setFont(_ui_font(14))
         form_layout.addRow("", self._config_status)
         form_layout.addRow(lbl_device, device_row)
         form_layout.addRow("", self._device_refresh_status)
@@ -250,7 +269,7 @@ class SettingsWidget(QtWidgets.QWidget):
         self._channel_left_combo.currentIndexChanged.connect(self._on_channel_changed)
 
         lbl_channel_left = QtWidgets.QLabel("Left Channel:")
-        lbl_channel_left.setFont(QtGui.QFont("Arial", 14))
+        lbl_channel_left.setFont(_ui_font(14))
         form_layout.addRow(lbl_channel_left, self._channel_left_combo)
 
         # Channel Selection - Right Channel
@@ -261,7 +280,7 @@ class SettingsWidget(QtWidgets.QWidget):
         self._channel_right_combo.currentIndexChanged.connect(self._on_channel_changed)
 
         lbl_channel_right = QtWidgets.QLabel("Right Channel:")
-        lbl_channel_right.setFont(QtGui.QFont("Arial", 14))
+        lbl_channel_right.setFont(_ui_font(14))
         form_layout.addRow(lbl_channel_right, self._channel_right_combo)
 
         # Auto BPM Send
@@ -269,8 +288,8 @@ class SettingsWidget(QtWidgets.QWidget):
         self._bpm_mode_manual = QtWidgets.QRadioButton("Manual (Current)")
         self._bpm_mode_continuous = QtWidgets.QRadioButton("Continuous")
 
-        self._bpm_mode_manual.setFont(QtGui.QFont("Arial", CONTROL_FONT_SIZE))
-        self._bpm_mode_continuous.setFont(QtGui.QFont("Arial", CONTROL_FONT_SIZE))
+        self._bpm_mode_manual.setFont(_ui_font(CONTROL_FONT_SIZE))
+        self._bpm_mode_continuous.setFont(_ui_font(CONTROL_FONT_SIZE))
         self._bpm_mode_manual.setMinimumHeight(RADIO_BUTTON_MIN_HEIGHT)
         self._bpm_mode_continuous.setMinimumHeight(RADIO_BUTTON_MIN_HEIGHT)
         self._bpm_mode_manual.setStyleSheet(RADIO_BUTTON_STYLESHEET)
@@ -287,52 +306,53 @@ class SettingsWidget(QtWidgets.QWidget):
         bpm_layout.addStretch()
 
         lbl_bpm = QtWidgets.QLabel("Auto BPM Send:")
-        lbl_bpm.setFont(QtGui.QFont("Arial", 14))
+        lbl_bpm.setFont(_ui_font(14))
         form_layout.addRow(lbl_bpm, bpm_layout)
 
         # BPM Detection Range (min/max)
         self._bpm_min_spin = QtWidgets.QSpinBox()
-        self._bpm_min_spin.setRange(40, 240)
+        # Keep a valid gap possible at the edges: min can reach 230, max 240.
+        self._bpm_min_spin.setRange(40, 230)
         self._bpm_min_spin.setSingleStep(5)
         self._bpm_min_spin.setMinimumHeight(RADIO_BUTTON_MIN_HEIGHT)
         self._bpm_min_spin.setMinimumWidth(120)
-        self._bpm_min_spin.setFont(QtGui.QFont("Arial", CONTROL_FONT_SIZE))
+        self._bpm_min_spin.setFont(_ui_font(CONTROL_FONT_SIZE))
         self._bpm_min_spin.valueChanged.connect(self._on_bpm_range_changed)
 
         self._bpm_max_spin = QtWidgets.QSpinBox()
-        self._bpm_max_spin.setRange(40, 240)
+        self._bpm_max_spin.setRange(50, 240)
         self._bpm_max_spin.setSingleStep(5)
         self._bpm_max_spin.setMinimumHeight(RADIO_BUTTON_MIN_HEIGHT)
         self._bpm_max_spin.setMinimumWidth(120)
-        self._bpm_max_spin.setFont(QtGui.QFont("Arial", CONTROL_FONT_SIZE))
+        self._bpm_max_spin.setFont(_ui_font(CONTROL_FONT_SIZE))
         self._bpm_max_spin.valueChanged.connect(self._on_bpm_range_changed)
 
         bpm_range_layout = QtWidgets.QHBoxLayout()
         bpm_range_layout.addWidget(self._bpm_min_spin)
         lbl_bpm_dash = QtWidgets.QLabel("-")
-        lbl_bpm_dash.setFont(QtGui.QFont("Arial", 14))
+        lbl_bpm_dash.setFont(_ui_font(14))
         bpm_range_layout.addWidget(lbl_bpm_dash)
         bpm_range_layout.addWidget(self._bpm_max_spin)
         bpm_range_layout.addStretch()
 
         lbl_bpm_range = QtWidgets.QLabel("BPM Range:")
-        lbl_bpm_range.setFont(QtGui.QFont("Arial", 14))
+        lbl_bpm_range.setFont(_ui_font(14))
         form_layout.addRow(lbl_bpm_range, bpm_range_layout)
 
         # Lock Delay Checkbox
         self._lock_delay_checkbox = QtWidgets.QCheckBox("Lock Delay A/B Together")
-        self._lock_delay_checkbox.setFont(QtGui.QFont("Arial", CONTROL_FONT_SIZE))
+        self._lock_delay_checkbox.setFont(_ui_font(CONTROL_FONT_SIZE))
         self._lock_delay_checkbox.setMinimumHeight(CHECKBOX_MIN_HEIGHT)
         self._lock_delay_checkbox.setStyleSheet(CHECKBOX_STYLESHEET)
         self._lock_delay_checkbox.stateChanged.connect(self._on_lock_delay_changed)
 
         lbl_lock_delay = QtWidgets.QLabel("Delay Lock:")
-        lbl_lock_delay.setFont(QtGui.QFont("Arial", 14))
+        lbl_lock_delay.setFont(_ui_font(14))
         form_layout.addRow(lbl_lock_delay, self._lock_delay_checkbox)
 
         # Lock Feedback Checkbox
         self._lock_feedback_checkbox = QtWidgets.QCheckBox("Lock Feedback A/B Together")
-        self._lock_feedback_checkbox.setFont(QtGui.QFont("Arial", CONTROL_FONT_SIZE))
+        self._lock_feedback_checkbox.setFont(_ui_font(CONTROL_FONT_SIZE))
         self._lock_feedback_checkbox.setMinimumHeight(CHECKBOX_MIN_HEIGHT)
         self._lock_feedback_checkbox.setStyleSheet(CHECKBOX_STYLESHEET)
         self._lock_feedback_checkbox.stateChanged.connect(
@@ -340,18 +360,18 @@ class SettingsWidget(QtWidgets.QWidget):
         )
 
         lbl_lock_feedback = QtWidgets.QLabel("Feedback Lock:")
-        lbl_lock_feedback.setFont(QtGui.QFont("Arial", 14))
+        lbl_lock_feedback.setFont(_ui_font(14))
         form_layout.addRow(lbl_lock_feedback, self._lock_feedback_checkbox)
 
         # Lock Pitch Checkbox
         self._lock_pitch_checkbox = QtWidgets.QCheckBox("Lock Pitch A/B Together")
-        self._lock_pitch_checkbox.setFont(QtGui.QFont("Arial", CONTROL_FONT_SIZE))
+        self._lock_pitch_checkbox.setFont(_ui_font(CONTROL_FONT_SIZE))
         self._lock_pitch_checkbox.setMinimumHeight(CHECKBOX_MIN_HEIGHT)
         self._lock_pitch_checkbox.setStyleSheet(CHECKBOX_STYLESHEET)
         self._lock_pitch_checkbox.stateChanged.connect(self._on_lock_pitch_changed)
 
         lbl_lock_pitch = QtWidgets.QLabel("Pitch Lock:")
-        lbl_lock_pitch.setFont(QtGui.QFont("Arial", 14))
+        lbl_lock_pitch.setFont(_ui_font(14))
         form_layout.addRow(lbl_lock_pitch, self._lock_pitch_checkbox)
 
         # Theme Selection
@@ -367,7 +387,7 @@ class SettingsWidget(QtWidgets.QWidget):
         self._theme_combo.currentIndexChanged.connect(self._on_theme_changed)
 
         lbl_theme = QtWidgets.QLabel("Theme:")
-        lbl_theme.setFont(QtGui.QFont("Arial", 14))
+        lbl_theme.setFont(_ui_font(14))
         form_layout.addRow(lbl_theme, self._theme_combo)
 
         # Display Brightness Slider
@@ -406,7 +426,7 @@ class SettingsWidget(QtWidgets.QWidget):
         self._brightness_slider.valueChanged.connect(self._on_brightness_changed)
 
         lbl_brightness = QtWidgets.QLabel("Brightness:")
-        lbl_brightness.setFont(QtGui.QFont("Arial", 14))
+        lbl_brightness.setFont(_ui_font(14))
         form_layout.addRow(lbl_brightness, self._brightness_slider)
 
         # Add the form widget to scroll area
@@ -416,7 +436,7 @@ class SettingsWidget(QtWidgets.QWidget):
         # Back Button
         self._btn_back = QtWidgets.QPushButton("Back")
         self._btn_back.setMinimumHeight(50)
-        self._btn_back.setFont(QtGui.QFont("Arial", 16))
+        self._btn_back.setFont(_ui_font(16))
         self._btn_back.clicked.connect(self.back_requested.emit)
         layout.addWidget(self._btn_back)
 
@@ -503,9 +523,10 @@ class SettingsWidget(QtWidgets.QWidget):
         if self._channel_left_combo is None or self._channel_right_combo is None:
             return
 
-        # Block signals to prevent triggering _on_channel_changed during population
-        self._channel_left_combo.blockSignals(True)
-        self._channel_right_combo.blockSignals(True)
+        # Block signals to prevent triggering _on_channel_changed during
+        # population, preserving any outer block state.
+        left_was_blocked = self._channel_left_combo.blockSignals(True)
+        right_was_blocked = self._channel_right_combo.blockSignals(True)
 
         try:
             self._channel_left_combo.clear()
@@ -525,9 +546,8 @@ class SettingsWidget(QtWidgets.QWidget):
             except Exception as e:
                 logging.error(f"Error getting device info: {e}")
         finally:
-            # Always re-enable signals
-            self._channel_left_combo.blockSignals(False)
-            self._channel_right_combo.blockSignals(False)
+            self._channel_left_combo.blockSignals(left_was_blocked)
+            self._channel_right_combo.blockSignals(right_was_blocked)
 
     def _restore_audio_selection(self) -> None:
         """Restore the saved device/channel selection into the combo boxes."""
@@ -703,16 +723,27 @@ class SettingsWidget(QtWidgets.QWidget):
         self._bpm_min_spin.blockSignals(False)
         self._bpm_max_spin.blockSignals(False)
 
-        # Lock settings
-        self._lock_delay_checkbox.setChecked(self.config.lock_delay)
-        self._lock_feedback_checkbox.setChecked(self.config.lock_feedback)
-        self._lock_pitch_checkbox.setChecked(self.config.lock_pitch)
+        # Lock settings and theme: block signals while restoring so loading
+        # an existing config does not schedule a redundant startup save.
+        for checkbox, value in (
+            (self._lock_delay_checkbox, self.config.lock_delay),
+            (self._lock_feedback_checkbox, self.config.lock_feedback),
+            (self._lock_pitch_checkbox, self.config.lock_pitch),
+        ):
+            was_blocked = checkbox.blockSignals(True)
+            try:
+                checkbox.setChecked(value)
+            finally:
+                checkbox.blockSignals(was_blocked)
 
-        # Theme
         theme_mode = self.config.theme_mode
         theme_idx = self._theme_combo.findData(theme_mode)
         if theme_idx >= 0:
-            self._theme_combo.setCurrentIndex(theme_idx)
+            was_blocked = self._theme_combo.blockSignals(True)
+            try:
+                self._theme_combo.setCurrentIndex(theme_idx)
+            finally:
+                self._theme_combo.blockSignals(was_blocked)
 
         # Brightness - read from hardware and gray out if not available
         if self._brightness_slider:
@@ -733,37 +764,43 @@ class SettingsWidget(QtWidgets.QWidget):
 
     def _on_device_changed(self, index: int) -> None:
         device_id = self._device_combo.itemData(index)
-        if device_id is not None:
-            self.config.audio_input_device_id = int(device_id)
-            logging.info(f"Selected audio device: {device_id}")
+        if device_id is None:
+            return
+        self.config.audio_input_device_id = int(device_id)
+        logging.info(f"Selected audio device: {device_id}")
 
-            # Populate channels for the new device (signals already blocked inside)
-            self._populate_channels(device_id)
+        # Populate channels for the new device (signals already blocked inside)
+        self._populate_channels(int(device_id))
 
-            # Block signals while setting default channels to prevent duplicate saves
-            if self._channel_left_combo:
-                self._channel_left_combo.blockSignals(True)
-            if self._channel_right_combo:
-                self._channel_right_combo.blockSignals(True)
-
-            try:
-                # Reset to default channels [0, 1] when device changes
-                if self._channel_left_combo and self._channel_left_combo.count() > 0:
-                    self._channel_left_combo.setCurrentIndex(0)
-                if self._channel_right_combo and self._channel_right_combo.count() > 1:
-                    self._channel_right_combo.setCurrentIndex(1)
-
-                # Save default channels
-                self.config.audio_selected_channels = [0, 1]
-            finally:
-                # Re-enable signals
-                if self._channel_left_combo:
-                    self._channel_left_combo.blockSignals(False)
-                if self._channel_right_combo:
-                    self._channel_right_combo.blockSignals(False)
-
-            # Signal that audio settings changed, requiring beat detector restart
+        left = self._channel_left_combo
+        right = self._channel_right_combo
+        if left is None or right is None:
             self.audio_settings_changed.emit()
+            return
+
+        # Block signals while setting default channels to prevent duplicate saves
+        left_was_blocked = left.blockSignals(True)
+        right_was_blocked = right.blockSignals(True)
+        try:
+            # Reset to the first channels the device actually exposes: mono
+            # devices must save [0, 0], not an invalid [0, 1].
+            if left.count() > 0:
+                left.setCurrentIndex(0)
+            if right.count() > 0:
+                right.setCurrentIndex(1 if right.count() > 1 else 0)
+            left_data = left.currentData()
+            right_data = right.currentData()
+            if left_data is not None and right_data is not None:
+                self.config.audio_selected_channels = [
+                    int(left_data),
+                    int(right_data),
+                ]
+        finally:
+            left.blockSignals(left_was_blocked)
+            right.blockSignals(right_was_blocked)
+
+        # Signal that audio settings changed, requiring beat detector restart
+        self.audio_settings_changed.emit()
 
     def _on_bpm_mode_changed(self, button: QtWidgets.QAbstractButton) -> None:
         if button == self._bpm_mode_continuous:
@@ -772,24 +809,30 @@ class SettingsWidget(QtWidgets.QWidget):
             self.config.auto_bpm_mode = "manual"
         logging.info(f"BPM mode changed to: {self.config.auto_bpm_mode}")
 
+    @staticmethod
+    def _set_spin_value_silently(spin: QtWidgets.QSpinBox, value: int) -> None:
+        was_blocked = spin.blockSignals(True)
+        try:
+            spin.setValue(value)
+        finally:
+            spin.blockSignals(was_blocked)
+
     def _on_bpm_range_changed(self) -> None:
-        """Save BPM detection range, keeping min < max."""
+        """Save BPM detection range, keeping min < max at both boundaries."""
         min_bpm = self._bpm_min_spin.value()
         max_bpm = self._bpm_max_spin.value()
 
         if min_bpm >= max_bpm:
-            # Push the counterpart out (without re-triggering this handler)
+            # Push the counterpart out (without re-triggering this handler).
+            # The ranges guarantee room on the other side: min <= 230 and
+            # max >= 50, so min + 10 <= 240 and max - 10 >= 40 always hold.
             sender = self.sender()
-            if sender is self._bpm_min_spin:
-                max_bpm = min(min_bpm + 10, 240)
-                self._bpm_max_spin.blockSignals(True)
-                self._bpm_max_spin.setValue(max_bpm)
-                self._bpm_max_spin.blockSignals(False)
+            if sender is self._bpm_max_spin:
+                min_bpm = max(max_bpm - 10, self._bpm_min_spin.minimum())
+                self._set_spin_value_silently(self._bpm_min_spin, min_bpm)
             else:
-                min_bpm = max(max_bpm - 10, 40)
-                self._bpm_min_spin.blockSignals(True)
-                self._bpm_min_spin.setValue(min_bpm)
-                self._bpm_min_spin.blockSignals(False)
+                max_bpm = min(min_bpm + 10, self._bpm_max_spin.maximum())
+                self._set_spin_value_silently(self._bpm_max_spin, max_bpm)
 
         self.config.audio_min_bpm = float(min_bpm)
         self.config.audio_max_bpm = float(max_bpm)
@@ -804,32 +847,42 @@ class SettingsWidget(QtWidgets.QWidget):
         left_channel = self._channel_left_combo.currentData()
         right_channel = self._channel_right_combo.currentData()
 
-        if left_channel is not None and right_channel is not None:
-            # Validate against device capabilities
-            device_id = self.config.audio_input_device_id
-            if device_id is not None:
-                try:
-                    info = sd.query_devices(device_id)
-                    max_channels = int(info.get("max_input_channels", 2))
+        if left_channel is None or right_channel is None:
+            return
 
-                    # If selected channels exceed device capabilities, reset to [0, 1]
-                    if left_channel >= max_channels or right_channel >= max_channels:
-                        logging.warning(
-                            f"Selected channels [{left_channel}, {right_channel}] exceed device max {max_channels}, resetting to [0, 1]"
-                        )
-                        left_channel = 0
-                        right_channel = 1
-                        self._channel_left_combo.setCurrentIndex(0)
-                        if self._channel_right_combo.count() > 1:
-                            self._channel_right_combo.setCurrentIndex(1)
-                except Exception as e:
-                    logging.error(f"Error validating channels: {e}")
-                    left_channel = 0
-                    right_channel = 1
+        # Validate against device capabilities
+        device_id = self.config.audio_input_device_id
+        reset_channels = False
+        if device_id is not None:
+            try:
+                info = sd.query_devices(device_id)
+                max_channels = int(info.get("max_input_channels", 2))
+                if left_channel >= max_channels or right_channel >= max_channels:
+                    logging.warning(
+                        f"Selected channels [{left_channel}, {right_channel}] exceed device max {max_channels}, resetting to [0, 1]"
+                    )
+                    reset_channels = True
+            except Exception as e:
+                logging.error(f"Error validating channels: {e}")
+                reset_channels = True
 
-            self.config.audio_selected_channels = [left_channel, right_channel]
-            logging.info(f"Selected channels: {[left_channel, right_channel]}")
-            self.audio_settings_changed.emit()
+        if reset_channels:
+            left_channel = 0
+            right_channel = 1 if self._channel_right_combo.count() > 1 else 0
+            left_was_blocked = self._channel_left_combo.blockSignals(True)
+            right_was_blocked = self._channel_right_combo.blockSignals(True)
+            try:
+                self._channel_left_combo.setCurrentIndex(0)
+                self._channel_right_combo.setCurrentIndex(
+                    1 if self._channel_right_combo.count() > 1 else 0
+                )
+            finally:
+                self._channel_left_combo.blockSignals(left_was_blocked)
+                self._channel_right_combo.blockSignals(right_was_blocked)
+
+        self.config.audio_selected_channels = [left_channel, right_channel]
+        logging.info(f"Selected channels: {[left_channel, right_channel]}")
+        self.audio_settings_changed.emit()
 
     def _on_lock_delay_changed(self, state: int) -> None:
         self.config.lock_delay = state == QtCore.Qt.CheckState.Checked.value

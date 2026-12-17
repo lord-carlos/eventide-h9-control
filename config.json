@@ -46,6 +46,9 @@
             "settings": [
                 "S"
             ],
+            "show_all_knobs": [
+                "K"
+            ],
             "next_preset": [
                 "Right"
             ],
