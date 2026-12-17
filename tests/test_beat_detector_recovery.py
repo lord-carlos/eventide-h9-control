@@ -47,6 +47,7 @@ class FakeInputStream:
 
     instances: list[FakeInputStream] = []
     fail_to_open = False
+    fail_on_start = False
 
     def __init__(
         self,
@@ -76,6 +77,8 @@ class FakeInputStream:
         return self.started and not self.stopped
 
     def start(self) -> None:
+        if FakeInputStream.fail_on_start:
+            raise RuntimeError("stream start failed")
         self.started = True
 
     def stop(self) -> None:
@@ -90,10 +93,12 @@ def install_fake_sd(
     devices: list[dict],
     *,
     fail_to_open: bool = False,
+    fail_on_start: bool = False,
 ) -> dict:
     """Patch ``beat_detector.sd`` with a fake module; returns mutable state."""
     FakeInputStream.instances = []
     FakeInputStream.fail_to_open = fail_to_open
+    FakeInputStream.fail_on_start = fail_on_start
     state = {"devices": list(devices)}
 
     def query_devices(device=None, kind=None):
@@ -355,6 +360,87 @@ def test_start_stream_device_index_overrides_config(
     assert detector._start_stream() is True
     assert FakeInputStream.instances[-1].device == 0
     detector._cleanup_stream()
+
+
+def test_recovery_resets_both_ring_buffer_cursors(
+    monkeypatch: pytest.MonkeyPatch,
+    detector: BeatDetector,
+) -> None:
+    install_fake_sd(monkeypatch, [USB_DEVICE])
+    monkeypatch.setattr(detector, "_start_stream", lambda *a, **kw: True)
+    monkeypatch.setattr(detector._stop_event, "wait", lambda timeout=None: False)
+    detector.write_index = 5000
+    detector.last_read_total = 4000
+
+    assert detector._attempt_recovery() is True
+
+    assert detector.write_index == 0
+    assert detector.last_read_total == 0
+
+
+def test_calculate_bpm_reports_false_for_silence(detector: BeatDetector) -> None:
+    silence = np.zeros(1024, dtype=np.float32)
+    assert detector._calculate_bpm(silence) is False
+
+
+def test_stop_interrupts_the_analysis_wait_promptly(
+    monkeypatch: pytest.MonkeyPatch,
+    detector: BeatDetector,
+) -> None:
+    install_fake_sd(monkeypatch, [USB_DEVICE])
+    monkeypatch.setattr(beat_detector, "UPDATE_INTERVAL", 5.0)
+
+    detector.start()
+    time.sleep(0.05)  # let the analysis loop enter its wait
+    thread = detector.analysis_thread
+    assert thread is not None and thread.is_alive()
+
+    started = time.monotonic()
+    detector.stop()
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 0.5
+    assert not thread.is_alive()
+    assert detector.analysis_thread is None
+
+
+def test_start_after_stop_does_not_revive_the_old_thread(
+    monkeypatch: pytest.MonkeyPatch,
+    detector: BeatDetector,
+    fast_loop: None,
+) -> None:
+    install_fake_sd(monkeypatch, [USB_DEVICE])
+
+    detector.start()
+    old_thread = detector.analysis_thread
+    assert old_thread is not None
+    detector.stop()
+    assert not old_thread.is_alive()
+
+    detector.start()
+    try:
+        assert detector.analysis_thread is not None
+        assert detector.analysis_thread is not old_thread
+        assert detector.analysis_thread.is_alive()
+        assert sum(
+            t.is_alive() for t in threading.enumerate() if t.name != "MainThread"
+        ) >= 1
+        time.sleep(0.05)
+        assert not old_thread.is_alive()
+    finally:
+        detector.stop()
+
+
+def test_failed_stream_start_is_closed_and_cleared(
+    monkeypatch: pytest.MonkeyPatch,
+    detector: BeatDetector,
+) -> None:
+    install_fake_sd(monkeypatch, [USB_DEVICE], fail_on_start=True)
+
+    assert detector._start_stream() is False
+
+    assert FakeInputStream.instances[-1].closed is True
+    assert detector.stream is None
 
 
 def test_input_overflow_still_requests_recovery(

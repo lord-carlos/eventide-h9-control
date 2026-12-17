@@ -109,6 +109,9 @@ class BeatDetector(QObject):
         self.running = False
         self.analysis_thread: threading.Thread | None = None
         self._stop_event = threading.Event()
+        # Bumped on every start/stop so a lingering analysis thread from a
+        # previous run can never emit BPM after stop or alongside a new run.
+        self._analysis_generation = 0
 
         # Audio parameters (sample rate may be adjusted to device native rate)
         self.sample_rate = SAMPLE_RATE
@@ -151,6 +154,7 @@ class BeatDetector(QObject):
         # Tempo change confirmation state (hysteresis)
         self._pending_bpm: float | None = None  # Candidate tempo awaiting confirmation
         self._pending_count: int = 0  # Consecutive readings agreeing with candidate
+        self._stuck_bpm_logged: bool = False
 
         # sounddevice setup
         self.stream: sd.InputStream | None = None
@@ -215,7 +219,7 @@ class BeatDetector(QObject):
             self.ring_buffer[: sample_count - first_part] = samples[first_part:]
 
         self.write_index += sample_count  # publish (single assignment)
-        self.last_callback_time = time.time()
+        self.last_callback_time = time.monotonic()
 
     def _extract_stereo_channels_fast(self, indata: np.ndarray) -> np.ndarray:
         """
@@ -256,6 +260,18 @@ class BeatDetector(QObject):
         if self.running:
             return
 
+        # Retire any lingering analysis thread from a previous stop before
+        # creating a new one: two loops must never share the ring buffer.
+        previous_thread = self.analysis_thread
+        if previous_thread is not None and previous_thread.is_alive():
+            self._stop_event.set()
+            previous_thread.join(timeout=2.0)
+            if previous_thread.is_alive():
+                logging.warning(
+                    "Previous audio analysis thread is still stopping; "
+                    "starting a fresh generation"
+                )
+
         # Read detectable BPM range from config (validated defensively)
         self.min_bpm = float(self.config.audio_min_bpm)
         self.max_bpm = float(self.config.audio_max_bpm)
@@ -266,10 +282,16 @@ class BeatDetector(QObject):
             self.min_bpm, self.max_bpm = 90.0, 150.0
 
         self.running = True
-        self._stop_event.clear()
+        self._analysis_generation += 1
+        generation = self._analysis_generation
+        # A fresh stop event per generation: a lingering thread keeps its own
+        # (already set) event and can never be revived by the new run.
+        self._stop_event = threading.Event()
         self._needs_recovery = False
         self.recovery_attempts = 0
         self.callback_stall_count = 0
+        self.same_bpm_count = 0
+        self._stuck_bpm_logged = False
         self._bpm_loss_cleared = False
         self.status_text = "Starting"
 
@@ -280,7 +302,11 @@ class BeatDetector(QObject):
             self.status_text = "Audio disconnected (retrying)"
 
         # Start analysis thread with lower priority
-        self.analysis_thread = threading.Thread(target=self._analysis_loop, daemon=True)
+        self.analysis_thread = threading.Thread(
+            target=self._analysis_loop,
+            args=(self._stop_event, generation),
+            daemon=True,
+        )
         self.analysis_thread.start()
 
         logging.info("BeatDetector started with ring buffer.")
@@ -377,14 +403,26 @@ class BeatDetector(QObject):
 
     def stop(self) -> None:
         """Stop the beat detection."""
-        if not self.running:
+        if not self.running and self.analysis_thread is None:
             return
         self.running = False
+        self._analysis_generation += 1
         self._stop_event.set()
 
-        if self.analysis_thread and self.analysis_thread.is_alive():
-            self.analysis_thread.join(timeout=2.0)
-        self.analysis_thread = None
+        thread = self.analysis_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
+            if thread.is_alive():
+                logging.warning(
+                    "Audio analysis thread did not stop within 2.0s; "
+                    "it will exit on its own once the current pass completes"
+                )
+        # Keep the reference when the join timed out so a later start() can
+        # still wait for the old generation to finish.
+        if thread is not None and thread.is_alive():
+            self.analysis_thread = thread
+        else:
+            self.analysis_thread = None
 
         self._cleanup_stream()
         self.status_text = "Stopped"
@@ -405,7 +443,11 @@ class BeatDetector(QObject):
         self.write_index = 0
         self.last_read_total = 0
 
-    def _analysis_loop(self) -> None:
+    def _analysis_loop(
+        self,
+        stop_event: threading.Event | None = None,
+        generation: int | None = None,
+    ) -> None:
         """Analysis Loop - heavy processing at lower priority."""
         # Lower thread priority to reduce callback jitter
         try:
@@ -414,11 +456,21 @@ class BeatDetector(QObject):
         except Exception:
             pass
 
-        while self.running and not self._stop_event.is_set():
-            time.sleep(UPDATE_INTERVAL)
+        stop = stop_event if stop_event is not None else self._stop_event
+
+        while (
+            self.running
+            and not stop.is_set()
+            and (generation is None or generation == self._analysis_generation)
+        ):
+            # Wait on the event instead of sleep() so stop() is prompt.
+            if stop.wait(UPDATE_INTERVAL):
+                break
+            if generation is not None and generation != self._analysis_generation:
+                break
 
             # Check for callback stall (>2 seconds without callback)
-            time_since_callback = time.time() - self.last_callback_time
+            time_since_callback = time.monotonic() - self.last_callback_time
             if self.last_callback_time > 0 and time_since_callback > 2.0:
                 logging.error(
                     f"Callback stall! No audio for {time_since_callback:.1f}s"
@@ -429,7 +481,7 @@ class BeatDetector(QObject):
             # Check if we need recovery. Retry forever: a missing (or
             # unplugged) device is expected to come back at some point.
             if self._needs_recovery:
-                if self._attempt_recovery():
+                if self._attempt_recovery(stop_event=stop, generation=generation):
                     logging.info("Stream recovered successfully")
                 else:
                     logging.error("Stream recovery failed, will retry")
@@ -453,18 +505,27 @@ class BeatDetector(QObject):
             self.last_read_total = self.write_index
 
             if snapshot is not None and len(snapshot) > 0:
-                self._calculate_bpm(snapshot)
+                calculated = self._calculate_bpm(snapshot, generation=generation)
 
-                # Check for stale raw BPM (same value repeated)
-                if self.last_raw_bpm == self._last_calculated_bpm:
-                    self.same_bpm_count += 1
-                    if self.same_bpm_count >= 15:  # ~30 seconds
-                        logging.warning(
-                            f"BPM appears stuck at {self.last_raw_bpm} for {self.same_bpm_count * 2}s"
-                        )
-                else:
-                    self.same_bpm_count = 0
-                    self._last_calculated_bpm = self.last_raw_bpm
+                # Check for stale raw BPM (same value repeated). Only count
+                # passes that actually produced a reading, otherwise silence
+                # would look "stuck" and spam the log.
+                if calculated:
+                    if self.last_raw_bpm == self._last_calculated_bpm:
+                        self.same_bpm_count += 1
+                        if (
+                            self.same_bpm_count >= 15
+                            and not self._stuck_bpm_logged
+                        ):
+                            logging.warning(
+                                f"BPM appears stuck at {self.last_raw_bpm} for "
+                                f"{self.same_bpm_count * 2}s"
+                            )
+                            self._stuck_bpm_logged = True
+                    else:
+                        self.same_bpm_count = 0
+                        self._stuck_bpm_logged = False
+                        self._last_calculated_bpm = self.last_raw_bpm
 
     def _read_ring_buffer(self, sample_count: int) -> np.ndarray | None:
         """
@@ -511,8 +572,14 @@ class BeatDetector(QObject):
             segment2 = self.ring_buffer[: read_len - first_part].copy()
             return np.concatenate([segment1, segment2])
 
-    def _attempt_recovery(self) -> bool:
+    def _attempt_recovery(
+        self,
+        *,
+        stop_event: threading.Event | None = None,
+        generation: int | None = None,
+    ) -> bool:
         """Attempt to recover the audio stream, retrying forever via backoff."""
+        stop = stop_event if stop_event is not None else self._stop_event
         self.recovery_attempts += 1
         attempt_num = self.recovery_attempts
 
@@ -533,7 +600,7 @@ class BeatDetector(QObject):
             self.bpm_detected.emit(-1.0)
             self._bpm_loss_cleared = True
 
-        if self._stop_event.wait(delay):
+        if stop.wait(delay):
             return False
 
         # Close existing stream
@@ -544,15 +611,30 @@ class BeatDetector(QObject):
         # and this runs on the analysis (consumer) thread itself.
         self.ring_buffer.fill(0)
         self.write_index = 0
+        # Also reset the consumer cursor: if recovery took the fallback
+        # device-info path (which skips _recalculate_buffer_sizes), a stale
+        # cursor would keep write_index - last_read_total negative forever.
+        self.last_read_total = 0
         self.last_callback_time = 0.0
         logging.info("Cleared ring buffer for fresh start")
 
         # Wait for USB device to settle
-        if self._stop_event.wait(0.5):
+        if stop.wait(0.5):
+            return False
+        if stop.is_set() or (
+            generation is not None and generation != self._analysis_generation
+        ):
             return False
 
         # Reopen stream, preferring the device we last used if it moved index
-        if self._start_stream(device_index=self._resolve_saved_identity()):
+        saved_device = self._resolve_saved_identity()
+        if self._start_stream(device_index=saved_device):
+            if stop.is_set() or (
+                generation is not None
+                and generation != self._analysis_generation
+            ):
+                self._cleanup_stream()
+                return False
             logging.info(f"Recovery successful (attempt {attempt_num})")
             self.recovery_attempts = 0
             self.last_recovery_time = time.time()
@@ -610,6 +692,7 @@ class BeatDetector(QObject):
 
     def _open_stream(self, device_index: int, channels: int) -> bool:
         """Open the sounddevice InputStream. Returns True on success."""
+        stream = None
         try:
             dev_info = sd.query_devices(device_index)
             max_channels = int(dev_info.get("max_input_channels", 1))
@@ -622,7 +705,7 @@ class BeatDetector(QObject):
             logging.info(f"  Latency: 'high' (for stability)")
 
             with self._stream_lock:
-                self.stream = sd.InputStream(
+                stream = sd.InputStream(
                     device=device_index,
                     channels=actual_channels,
                     samplerate=self.sample_rate,
@@ -631,7 +714,8 @@ class BeatDetector(QObject):
                     latency="high",
                     callback=self._audio_callback,
                 )
-                self.stream.start()
+                self.stream = stream
+                stream.start()
 
             logging.info("Stream opened and started successfully")
             # Remember which device this is so a replug that shifts indices
@@ -640,6 +724,16 @@ class BeatDetector(QObject):
             return True
         except Exception as e:
             logging.error(f"Failed to open audio stream on device {device_index}: {e}")
+            # If the stream was constructed but start() failed, close it so a
+            # failed recovery attempt does not leak an open device handle.
+            if stream is not None:
+                with self._stream_lock:
+                    try:
+                        stream.close()
+                    except Exception as close_exc:
+                        logging.debug(f"Error closing failed stream: {close_exc}")
+                    if self.stream is stream:
+                        self.stream = None
             return False
 
     def _cleanup_stream(self) -> None:
@@ -656,8 +750,10 @@ class BeatDetector(QObject):
                     self.stream = None
                     logging.info("Stream closed")
 
-    def _calculate_bpm(self, audio_data: np.ndarray) -> None:
-        """Calculate BPM from the provided audio buffer using Inter-Beat Intervals (IBI)."""
+    def _calculate_bpm(
+        self, audio_data: np.ndarray, *, generation: int | None = None
+    ) -> bool:
+        """Calculate BPM from the buffer. Returns True when a reading was produced."""
         try:
             # Convert stereo to mono by averaging channels
             if self.mono_mode:
@@ -670,10 +766,10 @@ class BeatDetector(QObject):
             if np.max(np.abs(mono_audio)) < SILENCE_THRESHOLD:
                 if HOLD_BPM_ON_SILENCE and self.bpm > 0:
                     logging.debug("Low audio level, holding previous BPM")
-                    return
+                    return False
                 else:
                     logging.debug("Buffer too quiet, skipping BPM calc")
-                    return
+                    return False
 
             # Resample to the analysis rate. Tempo is a ~2-3 Hz amplitude
             # modulation and the onset analysis discards everything above
@@ -716,7 +812,7 @@ class BeatDetector(QObject):
 
             if len(beats) < 2:
                 logging.debug("Not enough beats detected")
-                return
+                return False
 
             # Refine beat locations using parabolic interpolation for sub-frame accuracy
             refined_beats = self._refine_beats(beats, onset_env)
@@ -733,7 +829,7 @@ class BeatDetector(QObject):
 
             if len(valid_ibis) == 0:
                 logging.debug("No usable beat intervals, holding previous BPM")
-                return
+                return False
 
             # Cluster Averaging for precision
             raw_bpm = self._calculate_bpm_from_ibis(valid_ibis)
@@ -742,11 +838,20 @@ class BeatDetector(QObject):
             corrected_bpm = self._correct_harmonics(raw_bpm, onset_env, sr)
             self.last_raw_bpm = corrected_bpm
 
+            # A stop or restart may have happened while this pass was
+            # computing; never emit a stale tempo for an old generation.
+            if generation is not None and (
+                not self.running or generation != self._analysis_generation
+            ):
+                return False
+
             # Stabilize (EMA fine tracking + confirmed switching)
             self._update_stabilized_bpm(corrected_bpm)
+            return True
 
         except Exception as e:
             logging.error(f"Error calculating BPM: {e}")
+            return False
 
     def _correct_harmonics(
         self, raw_bpm: float, onset_env: np.ndarray, sr: int
